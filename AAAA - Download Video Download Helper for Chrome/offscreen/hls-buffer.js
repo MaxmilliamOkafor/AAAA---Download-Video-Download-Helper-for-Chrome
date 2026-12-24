@@ -1,298 +1,393 @@
 // Source-quality rolling buffer.
 //
 // Instead of re-encoding rendered pixels, this follows the stream's own HLS
-// media playlist and keeps the most recent *original* segments in memory.
-// A clip is those segments concatenated — the exact bytes the CDN sent, with
+// media playlist and keeps the most recent *original* segments. A clip is
+// those segments rewrapped as one MP4 — the broadcaster's own samples, with
 // no decode/encode round trip, so quality equals the broadcast.
 //
-// It also always buffers the highest-bandwidth rendition the stream offers
-// (subject to the user's cap), so you can watch at 720p to save bandwidth
-// and still clip at 1080p60 source.
+// It buffers the best rendition the stream offers (subject to the user's
+// cap), so you can watch at 720p and still clip at 1080p60 source.
+//
+// Built for unattended recording: every request has a time limit, segments
+// are kept strictly in order, and a lost connection is retried for minutes,
+// including through a fresh playlist address, before the capture is given up.
+
+const SCP_HLS_TIMING = {
+  playlistTimeoutMs: 10_000,
+  segmentTimeoutMs: 30_000,
+  segmentAttempts: 3,      // then the segment is left out and its gap closed
+  retryMs: [1000, 2000, 4000, 8000, 15_000],
+  refreshAfter: 2,         // failures in a row before asking for a new address
+  giveUpMs: 180_000,       // no new footage for this long ends the capture
+  minPollMs: 1000
+};
 
 class ScpHlsBuffer {
-  constructor({ tabId, playlistUrl, settings, onError }) {
+  // onEnd(message)      capture is over; awaited before the buffer is cleared
+  // refreshUrls()       current playlist addresses for this tab, best first
+  // isProtected(segment) footage that must not be dropped yet
+  // onPressure()        limits reached while protected footage is in the way
+  constructor({ tabId, playlistUrl, settings, onEnd, refreshUrls, isProtected, onPressure, timing }) {
     this.tabId = tabId;
     this.playlistUrl = playlistUrl;
     this.settings = settings;
-    this.onError = onError || (() => {});
+    this.onEnd = onEnd || (() => {});
+    this.refreshUrls = refreshUrls || (async () => []);
+    this.isProtected = isProtected || (() => false);
+    this.onPressure = onPressure || (() => {});
+    this.timing = { ...SCP_HLS_TIMING, ...timing };
 
-    this.mediaUrl = null;      // resolved rendition playlist
+    this.mediaUrl = null;      // rendition playlist being followed
     this.variant = null;       // chosen rendition metadata
     this.variants = [];        // every rendition the stream offers, best first
-    this.initSegment = null;   // { url, bytes } for fMP4
-    this.segments = [];        // [{ seq, duration, t, bytes: Uint8Array }]
-    this.bytes = 0;
-    this.seenSeq = new Set();
+    this.container = "ts";     // ts | mp4, as the stream delivers it
+    this.inits = new Map();    // init segment url -> Uint8Array, for fMP4
     this.startedAt = Date.now();
     this.stopped = false;
-    this.pollTimer = null;
-    this.consecutiveFailures = 0;
-    this.container = "ts";     // ts | mp4
-    this.primed = false;       // false until the live-edge starting point is set
+    this.run = 0;              // bumped to retire the running poll loop
+    this.wake = null;          // cuts the current wait short
     this.adSegmentsSkipped = 0;
+    this.adSecondsSkipped = 0;
     this.inAdBreak = false;
+    this.reconnecting = false;
+    this.reconnects = 0;
+    this.count = 0;            // numbers footage in arrival order, never reused
+    this.#clear();
+  }
+
+  #clear() {
+    this.segments = [];        // [{ n, seq, duration, t, bytes: Blob, init, discontinuity }]
+    this.bytes = 0;
+    this.seconds = 0;
+    this.lastSeq = null;       // newest sequence number dealt with
+    this.broken = false;       // footage is missing before the next segment
+    this.attempts = 0;         // tries at the segment currently wanted
+    this.lastProgress = Date.now();
   }
 
   async start() {
-    const text = await this.#fetchText(this.playlistUrl);
-    if (scpIsMasterPlaylist(text)) {
-      this.variants = scpParseMasterPlaylist(text, this.playlistUrl);
-      const cap = this.settings.sourceHeightCap || 0;
-      this.variant = scpPickVariant(this.variants, cap);
-      if (!this.variant) throw new Error("No playable renditions in the stream playlist.");
-      this.mediaUrl = this.variant.url;
-    } else {
-      this.mediaUrl = this.playlistUrl;
-    }
-    await this.#poll(); // prime immediately so the buffer starts filling
-    this.#scheduleNext();
-    return {
-      variant: this.variant,
-      mediaUrl: this.mediaUrl
-    };
+    await this.#open(this.playlistUrl);
+    await this.#poll(this.run); // first segment now, so failures surface here
+    this.#loop(++this.run);
+    return { variant: this.variant, mediaUrl: this.mediaUrl };
   }
 
-  // Switches which rendition is buffered. Renditions differ in resolution and
-  // encoder state, so segments from two of them cannot be concatenated into a
-  // playable file — the buffer restarts empty at the new quality.
+  // Resolves a playlist address to the rendition to follow.
+  async #open(url, preferred = null) {
+    const text = await this.#fetch(url, "text", this.timing.playlistTimeoutMs);
+    if (!/^#EXTM3U/.test(text.trimStart())) throw new Error("That address is not a stream playlist.");
+    if (!scpIsMasterPlaylist(text)) {
+      this.mediaUrl = url;
+      return;
+    }
+    const variants = scpParseMasterPlaylist(text, url);
+    const same = preferred && variants.find(v => v.height === preferred.height &&
+      Math.round(v.frameRate) === Math.round(preferred.frameRate));
+    const variant = same || scpPickVariant(variants, this.settings.sourceHeightCap || 0);
+    if (!variant) throw new Error("No playable renditions in the stream playlist.");
+    if (variant.separateAudio) throw new Error("This stream sends its sound separately, which source capture can't join.");
+    this.variants = variants.filter(v => !v.separateAudio);
+    this.variant = variant;
+    this.mediaUrl = variant.url;
+  }
+
+  // Switches which rendition is buffered. Footage at two resolutions cannot
+  // share one file, so the buffer restarts empty at the new quality.
   async switchTo(url) {
     const next = this.variants.find(v => v.url === url);
     if (!next) throw new Error("That quality is not offered by this stream.");
-    if (this.pollTimer) clearTimeout(this.pollTimer);
-
+    const run = ++this.run; // retires the loop following the old rendition
+    if (this.wake) this.wake();
     this.variant = next;
     this.mediaUrl = url;
-    this.segments = [];
-    this.seenSeq.clear();
-    this.bytes = 0;
-    this.initSegment = null;
-    this.primed = false;
+    this.#clear();
     this.startedAt = Date.now();
-    this.consecutiveFailures = 0;
-
-    await this.#poll();
-    this.#scheduleNext();
+    await this.#poll(run).catch(() => { /* the loop retries */ });
+    if (run === this.run) this.#loop(run);
     return { quality: this.#label(next) };
   }
 
   #label(v) {
     if (!v) return "source";
     const fps = v.frameRate ? Math.round(v.frameRate) : 0;
-    return `${v.height}p${fps && fps > 30 ? fps : ""}`;
+    return `${v.height}p${fps > 30 ? fps : ""}`;
   }
 
   stop() {
     this.stopped = true;
-    if (this.pollTimer) clearTimeout(this.pollTimer);
-    this.segments = [];
-    this.seenSeq.clear();
-    this.bytes = 0;
+    this.run++;
+    if (this.wake) this.wake();
+    this.#clear();
   }
 
   stats() {
-    const bufferedSeconds = this.segments.reduce((a, s) => a + s.duration, 0);
     const v = this.variant;
     return {
       mode: "source",
-      bufferedSeconds: Math.round(bufferedSeconds),
+      bufferedSeconds: Math.round(this.seconds),
       maxBufferSeconds: scpBufferSeconds(this.settings), // 0 = unlimited
       bufferedBytes: this.bytes,
       startedAt: this.startedAt,
-      quality: v ? `${v.height}p${v.frameRate ? Math.round(v.frameRate) : ""}` : "source",
+      quality: this.#label(v),
       width: v ? v.width : 0,
       height: v ? v.height : 0,
       frameRate: v && v.frameRate ? Math.round(v.frameRate) : 0,
       codec: v ? scpCodecLabel(v.codecs) : "",
-      // What a saved clip will be, after any MP4 rewrap.
-      container: this.container === "ts" && this.settings.outputFormat !== "original"
-        ? "mp4"
-        : this.container,
+      container: this.settings.outputFormat !== "original" ? "mp4" : this.container,
       adSegmentsSkipped: this.adSegmentsSkipped,
+      adSecondsExcluded: Math.round(this.adSecondsSkipped),
       inAdBreak: this.inAdBreak,
+      reconnecting: this.reconnecting,
+      reconnects: this.reconnects,
       // Everything the stream offers, so the popup can present a real picker.
       currentUrl: this.mediaUrl,
-      variants: this.variants.map(v => ({
-        url: v.url,
-        label: this.#label(v),
-        height: v.height,
-        frameRate: v.frameRate ? Math.round(v.frameRate) : 0,
-        bandwidthMbps: v.bandwidth ? v.bandwidth / 1e6 : 0,
-        codec: scpCodecLabel(v.codecs)
+      variants: this.variants.map(x => ({
+        url: x.url,
+        label: this.#label(x),
+        height: x.height,
+        frameRate: x.frameRate ? Math.round(x.frameRate) : 0,
+        bandwidthMbps: x.bandwidth ? x.bandwidth / 1e6 : 0,
+        codec: scpCodecLabel(x.codecs)
       })),
-      // Prefer the rendition's advertised bandwidth; fall back to measured.
-      bitrateMbps: v && v.bandwidth
-        ? v.bandwidth / 1e6
-        : bufferedSeconds > 0 ? (this.bytes * 8) / bufferedSeconds / 1e6 : 0,
+      // What is really arriving, once there is enough of it to measure.
+      bitrateMbps: this.seconds >= 4 ? (this.bytes * 8) / this.seconds / 1e6
+        : v && v.bandwidth ? v.bandwidth / 1e6 : 0,
       segmentCount: this.segments.length
     };
   }
 
-  // Builds a clip from original segments.
+  // Which segments a clip covers.
   //   { durationSeconds }  -> the trailing N seconds (manual clips)
   //   { since, until }     -> segments that arrived in that time window
-  //                           (automatic clips, which must tile exactly)
-  // MPEG-TS is rewrapped as MP4 when requested; the samples are untouched.
-  async makeClip({ durationSeconds = 0, since = null, until = null } = {}) {
-    let selected = [];
+  select({ durationSeconds = 0, since = null, until = null } = {}) {
     if (since != null) {
       const end = until != null ? until : Infinity;
-      selected = this.segments.filter(s => s.t >= since && s.t < end);
-    } else {
-      let total = 0;
-      for (let i = this.segments.length - 1; i >= 0; i--) {
-        selected.unshift(this.segments[i]);
-        total += this.segments[i].duration;
-        if (total >= durationSeconds) break;
-      }
+      return this.segments.filter(s => s.t >= since && s.t < end);
     }
+    let total = 0;
+    let from = this.segments.length;
+    while (from > 0 && total < durationSeconds) total += this.segments[--from].duration;
+    return this.segments.slice(from);
+  }
+
+  // Footage from number n on that automation may save now. Every segment opens
+  // on a keyframe, so a clip can end after any of them.
+  selectFrom(n) {
+    return this.segments.filter(s => s.n >= n);
+  }
+
+  // Nothing is held back in this mode: what has arrived is complete.
+  async settle() {}
+  async finalize() {}
+
+  // Builds the clip's files: [{ blob, lengthSeconds, extension }]. One file,
+  // unless the broadcast changed resolution within the clip.
+  async makeClip(request) {
+    const selected = Array.isArray(request) ? request : this.select(request);
     if (selected.length === 0) {
       throw new Error("Source buffer is still filling — try again in a few seconds.");
     }
-    const total = selected.reduce((a, s) => a + s.duration, 0);
-
-    if (this.container === "ts" && this.settings.outputFormat !== "original") {
+    if (this.settings.outputFormat !== "original") {
       try {
-        const out = await scpRemuxTsToMp4(
-          selected.map(s => ({ blob: s.bytes, duration: s.duration, seq: s.seq }))
-        );
-        return {
-          blob: new Blob(out.parts, { type: "video/mp4" }),
-          lengthSeconds: Math.round(total),
-          extension: "mp4"
-        };
+        const files = await scpSegmentsToMp4(selected.map(s => ({ ...s, blob: s.bytes })));
+        return files.map(f => ({ blob: f.blob, lengthSeconds: Math.round(f.durationSeconds), extension: "mp4" }));
       } catch (e) {
+        if (/copy-protected/.test(e.message)) throw e;
         // Never lose a clip to a container problem: fall back to the original.
-        console.warn("StreamClip: MP4 remux failed, saving .ts instead:", e.message);
+        console.warn("StreamClip: MP4 conversion failed, saving the original instead:", e.message);
       }
     }
-
+    const isMp4 = !!selected[0].init;
     const parts = [];
-    // fMP4 needs its init segment first or the file is undecodable.
-    if (this.container === "mp4" && this.initSegment) parts.push(this.initSegment.bytes);
-    for (const s of selected) parts.push(s.bytes);
-    return {
-      blob: new Blob(parts, { type: this.container === "mp4" ? "video/mp4" : "video/mp2t" }),
-      lengthSeconds: Math.round(total),
-      extension: this.container === "mp4" ? "mp4" : "ts"
-    };
+    let init = null;
+    for (const s of selected) {
+      // fMP4 needs its init segment first or the file is undecodable.
+      if (s.init && s.init !== init) { parts.push(s.init); init = s.init; }
+      parts.push(s.bytes);
+    }
+    return [{
+      blob: new Blob(parts, { type: isMp4 ? "video/mp4" : "video/mp2t" }),
+      lengthSeconds: Math.round(selected.reduce((a, s) => a + s.duration, 0)),
+      extension: isMp4 ? "mp4" : "ts"
+    }];
   }
 
-  #scheduleNext(delayMs) {
-    if (this.stopped) return;
-    // Poll at about half the segment duration so we never miss a segment.
-    const base = delayMs != null ? delayMs : Math.max(1000, (this.targetDuration || 2) * 500);
-    this.pollTimer = setTimeout(() => this.#poll().then(() => this.#scheduleNext()), base);
+  // -------------------------------------------------------------- following
+
+  #sleep(ms) {
+    return new Promise(resolve => {
+      const timer = setTimeout(resolve, ms);
+      this.wake = () => { clearTimeout(timer); resolve(); };
+    });
   }
 
-  async #poll() {
-    if (this.stopped) return;
-    try {
-      const text = await this.#fetchText(this.mediaUrl);
-      const playlist = scpParseMediaPlaylist(text, this.mediaUrl);
-      this.targetDuration = playlist.targetDuration || this.targetDuration;
+  async #loop(run) {
+    let failures = 0;
+    while (run === this.run) {
+      // Poll at about half the segment duration so no segment is missed.
+      const wait = failures
+        ? this.timing.retryMs[Math.min(failures, this.timing.retryMs.length) - 1]
+        : Math.max(this.timing.minPollMs, (this.targetDuration || 2) * 500);
+      await this.#sleep(wait);
+      if (run !== this.run) return;
 
-      if (playlist.initSegmentUrl) {
-        this.container = "mp4";
-        if (!this.initSegment || this.initSegment.url !== playlist.initSegmentUrl) {
-          const bytes = await this.#fetchBytes(playlist.initSegmentUrl);
-          this.initSegment = { url: playlist.initSegmentUrl, bytes };
-        }
+      let error = null;
+      try {
+        if (failures >= this.timing.refreshAfter) await this.#reconnect();
+        const ended = await this.#poll(run);
+        if (run !== this.run) return;
+        if (ended) { await this.#finish("The stream ended."); return; }
+        failures = 0;
+        this.reconnecting = false;
+      } catch (e) {
+        if (run !== this.run) return;
+        error = e;
+        failures++;
+        this.broken = true;
+        if (failures >= this.timing.refreshAfter) this.reconnecting = true;
       }
-
-      let fresh = playlist.segments.filter(s => !this.seenSeq.has(s.seq));
-
-      // On the very first poll the playlist already holds a full sliding
-      // window (~10 segments on Twitch). Downloading it all at once bursts
-      // tens of megabytes against the player and visibly stutters the stream.
-      // Start at the live edge instead: mark the backlog seen and buffer
-      // forward from now. Nothing is lost — monitoring only ever captures
-      // footage from the moment it starts.
-      if (!this.primed) {
-        this.primed = true;
-        const edge = fresh.slice(-1);
-        for (const seg of fresh.slice(0, -1)) this.seenSeq.add(seg.seq);
-        fresh = edge;
-      }
-
-      this.inAdBreak = !!playlist.inAdBreak;
-
-      for (const seg of fresh) {
-        if (this.stopped) return;
-        // Advertising never enters the buffer, so it can never reach a clip.
-        // Skipping the download also saves the bandwidth it would have cost.
-        if (seg.isAd && this.settings.excludeAds !== false) {
-          this.seenSeq.add(seg.seq);
-          this.adSegmentsSkipped++;
-          continue;
-        }
-        try {
-          const bytes = await this.#fetchBytes(seg.url);
-          this.seenSeq.add(seg.seq);
-          this.segments.push({
-            seq: seg.seq,
-            duration: seg.duration || this.targetDuration || 2,
-            t: Date.now(),
-            bytes
-          });
-          this.bytes += bytes.size;
-          if (this.container !== "mp4" && /\.ts(\?|$)/.test(seg.url)) this.container = "ts";
-        } catch {
-          // A single missed segment is normal on live edge; keep going.
-        }
-      }
-      this.#prune();
-
-      if (playlist.endList) {
-        // onError runs first so the owner can save what is left.
-        await this.onError("The stream ended.");
-        this.stop();
+      // Also covers a playlist that still answers but has stopped moving.
+      if (Date.now() - this.lastProgress > this.timing.giveUpMs) {
+        await this.#finish(error ? `Lost the source stream (${error.message}).` : "The stream stopped sending video.");
         return;
       }
-      this.consecutiveFailures = 0;
-    } catch (e) {
-      this.consecutiveFailures++;
-      // Live playlists rotate/expire; give up only after repeated failures.
-      if (this.consecutiveFailures >= 6) {
-        await this.onError(`Lost the source stream (${e.message}).`);
-        this.stop();
-      }
     }
   }
 
-  // 0 for either limit means unlimited — keep everything since monitoring
-  // began. Segments are held as Blobs, so Chrome can page them out to disk
-  // rather than pinning the JS heap, which is what makes very long buffers
-  // practical at all.
+  async #finish(message) {
+    try { await this.onEnd(message); } catch { /* the owner reports its own errors */ }
+    this.stop();
+  }
+
+  // The rendition address may have expired or moved: go back to the playlist
+  // we started from, then to whatever the page's own player uses now.
+  async #reconnect() {
+    const urls = [this.playlistUrl, ...(await this.refreshUrls().catch(() => []))];
+    let error = null;
+    for (const url of new Set(urls)) {
+      try {
+        const before = this.mediaUrl;
+        await this.#open(url, this.variant);
+        if (this.mediaUrl !== before) {
+          this.lastSeq = null; // another playlist may number its segments differently
+          this.reconnects++;
+        }
+        return;
+      } catch (e) { error = e; }
+    }
+    if (error) throw error;
+  }
+
+  // One look at the playlist. Resolves to true when the stream has ended.
+  async #poll(run) {
+    const text = await this.#fetch(this.mediaUrl, "text", this.timing.playlistTimeoutMs);
+    if (run !== this.run) return false;
+    const playlist = scpParseMediaPlaylist(text, this.mediaUrl);
+    if (playlist.encrypted) throw new Error("This stream is encrypted and can't be saved from source.");
+    const first = this.lastSeq == null && this.segments.length === 0;
+    if (first && playlist.recording) throw new Error("This is a recording, not a live stream.");
+    if (playlist.segments.length === 0 && first && !playlist.targetDuration) throw new Error("The stream playlist is empty.");
+    this.targetDuration = playlist.targetDuration || this.targetDuration;
+    this.inAdBreak = playlist.inAdBreak;
+
+    const list = playlist.segments;
+    const newest = list.length ? list[list.length - 1].seq : null;
+    let fresh;
+    if (this.lastSeq == null) {
+      // The playlist already holds a full window. Fetching all of it at once
+      // would burst tens of megabytes against the player and stutter the
+      // stream, so begin at the live edge.
+      fresh = list.slice(-1);
+      this.broken = this.segments.length > 0;
+    } else if (newest != null && newest < this.lastSeq - list.length - 5) {
+      // Numbering went far backwards: the broadcaster's encoder restarted.
+      // (A little backwards is only a CDN edge serving an older playlist.)
+      fresh = list.slice(-1);
+      this.broken = true;
+    } else {
+      fresh = list.filter(s => s.seq > this.lastSeq);
+    }
+
+    for (const seg of fresh) {
+      // Advertising never enters the buffer, so it can never reach a clip.
+      // Skipping the download also saves the bandwidth it would have cost.
+      if (seg.isAd && this.settings.excludeAds !== false) {
+        this.adSegmentsSkipped++;
+        this.adSecondsSkipped += seg.duration;
+        this.lastSeq = seg.seq;
+        this.lastProgress = Date.now();
+        this.broken = true;
+        continue;
+      }
+      try {
+        const init = seg.mapUrl ? await this.#init(seg.mapUrl) : null;
+        const bytes = await this.#fetch(seg.url, "blob", this.timing.segmentTimeoutMs);
+        if (run !== this.run) return false;
+        this.container = init ? "mp4" : "ts";
+        const duration = seg.duration || this.targetDuration || 2;
+        this.segments.push({
+          n: this.count++, seq: seg.seq, duration, t: Date.now(), bytes, init,
+          discontinuity: seg.discontinuity || this.broken
+        });
+        this.bytes += bytes.size;
+        this.seconds += duration;
+        this.broken = false;
+      } catch (e) {
+        if (run !== this.run) return false;
+        // Keep order: come back to this one before taking any newer segment.
+        if (++this.attempts < this.timing.segmentAttempts) throw e;
+        this.broken = true;
+      }
+      this.attempts = 0;
+      this.lastSeq = seg.seq;
+      this.lastProgress = Date.now();
+    }
+    this.#prune();
+    return playlist.endList;
+  }
+
+  async #init(url) {
+    if (!this.inits.has(url)) {
+      const blob = await this.#fetch(url, "blob", this.timing.segmentTimeoutMs);
+      this.inits.set(url, new Uint8Array(await blob.arrayBuffer()));
+    }
+    return this.inits.get(url);
+  }
+
+  // Drops the oldest footage once a limit is reached (0 means unlimited).
+  // Footage automation has not saved yet is spared: the owner is told to save
+  // it now, and only a buffer at twice its limits is cut regardless.
   #prune() {
     const maxSeconds = scpBufferSeconds(this.settings);
     const maxBytes = (this.settings.maxBufferMB || 0) * 1024 * 1024;
-    if (!maxSeconds && !maxBytes) return;
-
-    let total = this.segments.reduce((a, s) => a + s.duration, 0);
-    while (
-      this.segments.length > 1 &&
-      ((maxSeconds && total > maxSeconds) || (maxBytes && this.bytes > maxBytes))
-    ) {
+    const over = factor => (maxSeconds && this.seconds > maxSeconds * factor) || (maxBytes && this.bytes > maxBytes * factor);
+    while (this.segments.length > 1 && over(1)) {
+      if (this.isProtected(this.segments[0]) && !over(2)) {
+        this.onPressure();
+        return;
+      }
       const dropped = this.segments.shift();
-      total -= dropped.duration;
+      this.seconds -= dropped.duration;
       this.bytes -= dropped.bytes.size;
-      this.seenSeq.delete(dropped.seq);
     }
   }
 
-  async #fetchText(url) {
-    const res = await fetch(url, { credentials: "include", cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.text();
-  }
-
-  // Returns a Blob, not a typed array: Blob storage is managed by the browser
-  // and can spill to disk, so a multi-hour buffer does not have to fit in RAM.
-  async #fetchBytes(url) {
-    const res = await fetch(url, { credentials: "include", cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.blob();
+  // Segments are Blobs, which the browser can move to disk, so a buffer of
+  // several hours does not have to fit in memory.
+  async #fetch(url, as, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { credentials: "include", cache: "no-store", signal: controller.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res[as]();
+    } catch (e) {
+      throw e && e.name === "AbortError" ? new Error("no answer from the stream server") : e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 
 if (typeof globalThis !== "undefined") globalThis.ScpHlsBuffer = ScpHlsBuffer;
+if (typeof module !== "undefined" && module.exports) module.exports = { ScpHlsBuffer };

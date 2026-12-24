@@ -15,7 +15,8 @@ const SCP_DEFAULT_SETTINGS = {
   autoStartOnPopupOpen: true,
   // Start buffering as soon as a live channel page starts playing — no click.
   // Works through source capture, which needs no user gesture.
-  autoMonitor: true,      // opening the popup on a Twitch/Kick/YouTube stream starts monitoring
+  autoMonitor: true,
+  keepAwake: true,                 // the computer does not go to sleep while recording      // opening the popup on a Twitch/Kick/YouTube stream starts monitoring
 
   // Capture quality
   captureMode: "auto",        // auto (source when available) | source (never re-encode) | tab
@@ -35,7 +36,7 @@ const SCP_DEFAULT_SETTINGS = {
   frameRate: 60,              // 30 | 60
   videoBitrateMbps: 8,        // 4..40 — higher costs CPU and memory while encoding live
   audioBitrateKbps: 192,      // 96..320
-  codecPreference: "auto",    // auto | h264 | vp9 | vp8
+  codecPreference: "auto",    // auto | h264 | vp9 | av1
 
   // Output
   fileNameTemplate: "StreamClips/{site}/{streamer} - {date} {time} ({length}s)",
@@ -131,6 +132,7 @@ function scpNormalizeSettings(raw) {
   s.outputFormat = s.outputFormat === "original" ? "original" : "mp4";
   s.autoClipEnabled = s.autoClipEnabled !== false;
   s.autoMonitor = s.autoMonitor !== false;
+  s.keepAwake = s.keepAwake !== false;
   // Minutes, but not forced to whole ones: a 90-second segment is 1.5.
   s.autoClipMinutes = Math.min(720, Math.max(0.5, explicitNum(s.autoClipMinutes, 15)));
   s.notifyOnAutoClip = s.notifyOnAutoClip === true;
@@ -158,7 +160,7 @@ function scpNormalizeSettings(raw) {
   s.frameRate = s.frameRate === 30 ? 30 : 60;
   s.videoBitrateMbps = clampNum(s.videoBitrateMbps, 4, 40);
   s.audioBitrateKbps = clampNum(s.audioBitrateKbps, 96, 320);
-  if (!["auto", "h264", "vp9", "vp8"].includes(s.codecPreference)) s.codecPreference = "auto";
+  if (!["auto", "h264", "vp9", "av1"].includes(s.codecPreference)) s.codecPreference = "auto";
   if (typeof s.fileNameTemplate !== "string" || !s.fileNameTemplate.trim()) {
     s.fileNameTemplate = SCP_DEFAULT_SETTINGS.fileNameTemplate;
   }
@@ -339,6 +341,17 @@ function scpIsLiveChannelPage(url) {
   }
 }
 
+// The channel a Twitch or Kick page belongs to, lower case; null elsewhere.
+function scpPageChannel(url) {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)(twitch\.tv|kick\.com)$/.test(u.hostname)) return null;
+    return decodeURIComponent(u.pathname.split("/")[1] || "").toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
 // Identifies "the same stream page", so navigating to another channel in the
 // same tab is noticed even though the tab itself never closes.
 function scpPageKey(url) {
@@ -391,6 +404,7 @@ if (typeof globalThis !== "undefined") {
     scpIsLikelyStreamPage,
     scpIsLiveChannelPage,
     scpPageKey,
+    scpPageChannel,
     scpBufferSeconds,
     scpAutoClipSeconds,
     scpCodecLabel,

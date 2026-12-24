@@ -6,12 +6,10 @@
 // (theater mode, fullscreen, resize) so the crop follows the player.
 
 (() => {
-  if (window.__scpVideoLocatorInstalled) {
-    // Already running: just re-broadcast current geometry for the new caller.
-    if (window.__scpReportVideoRect) window.__scpReportVideoRect();
-    return;
-  }
-  window.__scpVideoLocatorInstalled = true;
+  // Injected at every start of a recording. A previous copy may have been cut
+  // off by an extension update, and has already reported a position the new
+  // recording has not heard of: retire it and report afresh.
+  if (window.__scpVideoLocator) window.__scpVideoLocator();
 
   // The stream player is the largest playing video on the page. Picking by
   // area avoids ad overlays, previews and picture-in-picture thumbnails.
@@ -126,23 +124,43 @@
     const encoded = JSON.stringify(payload);
     if (encoded === lastPayload) return;
     lastPayload = encoded;
+    // Without an id the extension was updated or removed under this page.
+    if (!chrome.runtime || !chrome.runtime.id) { stop(); return; }
     chrome.runtime
       .sendMessage({ target: "background", type: "video-rect", ...payload })
       .catch(() => {});
   }
 
-  window.__scpReportVideoRect = reportVideoRect;
+  // Layout events come in bursts (chat alone changes the page many times a
+  // second); one look per 100ms is enough to follow the player.
+  let queued = null;
+  function soon() {
+    if (!queued) queued = setTimeout(() => { queued = null; reportVideoRect(); }, 100);
+  }
 
-  window.addEventListener("resize", reportVideoRect, { passive: true });
-  document.addEventListener("fullscreenchange", reportVideoRect);
+  window.addEventListener("resize", soon, { passive: true });
+  window.addEventListener("scroll", soon, { passive: true, capture: true });
+  document.addEventListener("fullscreenchange", soon);
   // Players swap elements when switching quality or entering theater mode.
-  new MutationObserver(reportVideoRect).observe(document.documentElement, {
+  const observer = new MutationObserver(soon);
+  observer.observe(document.documentElement, {
     childList: true,
     subtree: true,
     attributes: true,
     attributeFilter: ["class", "style"]
   });
-  setInterval(reportVideoRect, 2000); // catches layout shifts nothing else fires for
+  const timer = setInterval(reportVideoRect, 1000); // catches shifts nothing else fires for
+
+  function stop() {
+    clearInterval(timer);
+    clearTimeout(queued);
+    observer.disconnect();
+    window.removeEventListener("resize", soon);
+    window.removeEventListener("scroll", soon, { capture: true });
+    document.removeEventListener("fullscreenchange", soon);
+    window.__scpVideoLocator = null;
+  }
+  window.__scpVideoLocator = stop;
 
   reportVideoRect();
 })();

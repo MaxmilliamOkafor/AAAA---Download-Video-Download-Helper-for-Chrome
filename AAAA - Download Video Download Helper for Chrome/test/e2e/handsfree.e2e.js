@@ -162,7 +162,10 @@ const ok = name => { passed++; console.log(`  ok  ${name}`); };
       assert.ok(probe(file, "format=format_name").includes("mp4"));
       assert.strictEqual(spawnSync("ffmpeg", ["-v", "error", "-i", file, "-f", "null", "-"]).stderr.toString().trim(), "");
       const pts = probe(file, "packet=pts_time", ["-select_streams", "v"]).split("\n").map(Number).sort((a, b) => a - b);
-      assert.ok(Math.max(...pts.slice(1).map((t, i) => t - pts[i])) < 0.02, "continuous playback");
+      // Straight through at 60 fps. Where the ad was cut out, one frame may be
+      // held until the sound before the cut has finished: at most one AAC frame.
+      const held = pts.slice(1).map((t, i) => t - pts[i]).filter(step => step > 0.02);
+      assert.ok(held.length <= 1 && held.every(step => step < 1 / 60 + 1024 / 48000), `continuous playback, got steps of ${held}`);
     }
     ok("the saved files are valid 1080p H.264 MP4s that play straight through");
 

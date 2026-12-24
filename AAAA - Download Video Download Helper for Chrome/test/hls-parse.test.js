@@ -242,4 +242,74 @@ test("ad-free playlists report no ads", () => {
   assert.ok(p.segments.every(s => s.isAd === false));
 });
 
+// --- real Twitch shape: dated segments, "live" titles, tags kept at the top ---
+// The ad's DATERANGE stays at the top of the sliding window until it scrolls
+// out, long after most of the ad's segments have. Its position says nothing.
+const at = s => new Date(Date.UTC(2026, 0, 1, 12, 0, 0) + s * 1000).toISOString();
+function twitchWindow(first, count, { adFrom, adTo, titles = true }) {
+  const lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:6", `#EXT-X-MEDIA-SEQUENCE:${first}`,
+    '#EXT-X-DATERANGE:ID="playlist-creation-1",CLASS="timestamp",START-DATE="' + at(0) + '",END-ON-NEXT=YES',
+    '#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="' + at(0) + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"',
+    `#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="${at(adFrom)}",DURATION=${(adTo - adFrom).toFixed(3)},X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"`];
+  for (let i = first; i < first + count; i++) {
+    const t = i * 2;
+    lines.push(`#EXT-X-PROGRAM-DATE-TIME:${at(t)}`, `#EXTINF:2.000,${!titles ? "" : t >= adFrom && t < adTo ? "Amazon|123" : "live"}`, `s${i}.ts`);
+  }
+  return scpParseMediaPlaylist(lines.join("\n"), "https://v.example/x.m3u8");
+}
+
+test("late in an ad, only the ad's remaining segments are flagged", () => {
+  // Ad ran 40s-70s; the window now covers 64s-84s.
+  const p = twitchWindow(32, 10, { adFrom: 40, adTo: 70 });
+  assert.deepStrictEqual(p.segments.map(s => s.isAd), [true, true, true, false, false, false, false, false, false, false]);
+  assert.strictEqual(p.inAdBreak, false);
+});
+
+test("dates alone are enough when segments carry no titles", () => {
+  const p = twitchWindow(18, 6, { adFrom: 40, adTo: 70, titles: false });
+  assert.deepStrictEqual(p.segments.map(s => s.isAd), [false, false, true, true, true, true]);
+  assert.strictEqual(p.inAdBreak, true);
+});
+
+test("an ad that is declared but not yet reached flags nothing", () => {
+  assert.ok(twitchWindow(5, 5, { adFrom: 40, adTo: 70 }).segments.every(s => !s.isAd));
+});
+
+test("classes that merely contain the letters 'ad' are not ads", () => {
+  for (const cls of ["broadcast-start", "metadata", "twitch-session", "loaded", "shadow"]) {
+    const p = scpParseMediaPlaylist(`#EXTM3U\n#EXT-X-DATERANGE:ID="x",CLASS="${cls}",DURATION=60\n#EXTINF:2,\na.ts`, "https://v.example/x.m3u8");
+    assert.strictEqual(p.segments[0].isAd, false, cls);
+  }
+});
+
+test("marks discontinuities and the init segment in force for each segment", () => {
+  const p = scpParseMediaPlaylist(["#EXTM3U", "#EXT-X-TARGETDURATION:2", '#EXT-X-MAP:URI="a.mp4"', "#EXTINF:2,", "1.m4s",
+    "#EXT-X-DISCONTINUITY", '#EXT-X-MAP:URI="b.mp4"', "#EXTINF:2,", "2.m4s", "#EXTINF:2,", "3.m4s"].join("\n"), "https://v.example/x.m3u8");
+  assert.deepStrictEqual(p.segments.map(s => [s.discontinuity, s.mapUrl.split("/").pop()]), [[false, "a.mp4"], [true, "b.mp4"], [false, "b.mp4"]]);
+});
+
+test("tells recordings and encrypted streams apart from live ones", () => {
+  const parse = extra => scpParseMediaPlaylist(`#EXTM3U\n${extra}\n#EXTINF:2,\na.ts`, "https://v.example/x.m3u8");
+  assert.deepStrictEqual([parse("").recording, parse("").encrypted], [false, false]);
+  assert.strictEqual(parse("#EXT-X-PLAYLIST-TYPE:VOD").recording, true);
+  assert.strictEqual(parse("#EXT-X-PLAYLIST-TYPE:EVENT").recording, false);
+  assert.strictEqual(parse('#EXT-X-KEY:METHOD=AES-128,URI="k"').encrypted, true);
+  assert.strictEqual(parse("#EXT-X-KEY:METHOD=NONE").encrypted, false);
+});
+
+test("never offers or picks an audio-only rendition as video", () => {
+  const v = scpParseMasterPlaylist(["#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,FRAME-RATE=60", "hi.m3u8",
+    '#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"', "audio.m3u8"].join("\n"), "https://v.example/m.m3u8");
+  assert.deepStrictEqual(v.map(x => x.height), [1080]);
+  assert.strictEqual(scpPickVariant(v, 720).height, 1080, "nothing fits the cap: smallest video, not sound alone");
+});
+
+test("notices renditions whose sound lives in another playlist", () => {
+  const v = scpParseMasterPlaylist(["#EXTM3U", '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="en",URI="audio.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=2560x1440,AUDIO="aud"', "split.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080", "whole.m3u8"].join("\n"), "https://v.example/m.m3u8");
+  assert.strictEqual(v.find(x => x.height === 1440).separateAudio, true);
+  assert.strictEqual(scpPickVariant(v, 0).height, 1080, "a clip with sound beats a sharper silent one");
+});
+
 console.log(`\n${passed} HLS parser tests passed`);

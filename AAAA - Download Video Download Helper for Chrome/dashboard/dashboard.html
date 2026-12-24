@@ -312,6 +312,10 @@
             <span>Start monitoring by itself when a live channel starts playing <em>(no click — Twitch, Kick and YouTube live, source mode)</em></span>
           </label>
           <label class="field check wide">
+            <input type="checkbox" data-setting="keepAwake" data-kind="bool" />
+            <span>Keep this computer awake while recording <em>(the screen can still turn off)</em></span>
+          </label>
+          <label class="field check wide">
             <input type="checkbox" data-setting="autoStartOnPopupOpen" data-kind="bool" />
             <span>Start monitoring when the popup opens on a Twitch, Kick or YouTube stream page</span>
           </label>
@@ -394,7 +398,7 @@
           <label class="field">
             <span class="label">Codec</span>
             <select class="input" data-setting="codecPreference" data-kind="text">
-              <option value="auto">Auto</option><option value="h264">H.264</option><option value="vp9">VP9</option><option value="vp8">VP8</option>
+              <option value="auto">Auto</option><option value="h264">H.264</option><option value="vp9">VP9</option><option value="av1">AV1</option>
             </select>
           </label>
           <label class="field check">

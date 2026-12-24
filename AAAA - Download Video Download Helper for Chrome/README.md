@@ -147,12 +147,25 @@ list, which is why MP4 is the default.
 | Records | The broadcaster's original HLS segments | The pixels the tab renders, cropped to the player |
 | Quality | Identical to the broadcast | Re-encoded; limited by what the player shows |
 | Starts by itself | Yes | No — needs a click on the tab |
-| Output | `.mp4` (or `.ts` if you choose) | `.webm` |
+| Output | `.mp4` (or `.ts` if you choose) | `.mp4` |
 | Cost while buffering | Bandwidth: the stream is downloaded a second time | CPU: a live encode |
 | Ads | Skipped from playlist markers, never downloaded | Cut using the player's ad indicator |
 
 Switching rendition on a stream's card restarts that stream's buffer, because
-segments at different resolutions cannot be joined into one file.
+segments at different resolutions cannot be joined into one file. If the
+broadcaster changes resolution mid-stream, the clip continues in a second file.
+
+## Left alone for hours
+
+- **Connection lost:** requests time out, failed segments are retried in
+  order, and an outage is ridden out for about three minutes, including through
+  a fresh playlist address, before the capture ends and saves what it has.
+- **Chrome suspends the extension's worker:** recording carries on in a
+  separate document, and the worker finds every running capture again.
+- **The computer:** it is kept from sleeping while something records (setting
+  in **Capture**), and recorded tabs are exempt from Memory Saver.
+- **Full buffer:** footage that has not been saved yet is saved early instead of
+  being dropped.
 
 ## Architecture
 
@@ -166,9 +179,10 @@ offscreen/               Long-lived capture document
   offscreen.js             capture engines, clip registry, highlights, routing
   shorts-engine.js         OpenShorts / SupoClip API clients
   hls-buffer.js            source mode: playlist polling, segment buffer
-  ts-to-mp4.js             MPEG-TS -> fragmented MP4 without re-encoding
+  tab-recorder.js          tab mode: crop to the player, record as MP4
+  ts-to-mp4.js             MPEG-TS and fMP4 segments -> MP4, no re-encoding
+  mp4-writer.js            writes one indexed MP4 from media fragments
   drive-upload.js          Drive v3 resumable uploads
-  webm-rebase.js           tab mode: rebases WebM timecodes to 0:00
 content/video-locator.js Tab mode: finds the player and detects ads
 content/chat-signal.js   Reads live chat on the page; sends per-second counts
 ui/                      Design system and the stream card, shared by both UIs
@@ -176,7 +190,7 @@ popup/                   Quick controls
 dashboard/               Live, library, automation and all settings
 shared/                  Settings model, HLS playlist parser, chat
                          highlight detector (hype.js)
-vendor/mux-mp4.min.js    mux.js 6.3.0 (Apache-2.0), the MP4 container writer
+vendor/mux-mp4.min.js    mux.js 6.3.0 (Apache-2.0), rewraps MPEG-TS
 test/                    Unit and end-to-end tests
 ```
 
@@ -196,41 +210,44 @@ to the Chrome Web Store, which assigns its own.
 ## Tests
 
 ```
-npm test            # 50 unit tests: playlist parser, highlight detector,
-                    # shorts-engine clients, Drive uploader, MP4 remux
-npm run test:e2e    # 17 checks in real Chromium with the extension loaded
+npm test            # 81 unit tests
+npm run test:e2e    # 35 checks in real Chromium with the extension loaded
 ```
 
-The end-to-end test serves a simulated live channel (with a stitched ad) from a
-local server mapped to a `twitch.tv` URL, opens it, and does nothing else. It
-asserts that capture starts on its own at the best rendition, the ad segment
-is never fetched, automatic clips tile the stream, a channel switch and a tab
-close each save the remainder, and the files Chromium writes are valid
-1080p H.264 MP4s that play straight through. The highlights test serves a
-channel page whose chat runs ordinary for 85 seconds and then bursts, plus an
-imitation of OpenShorts' API: it asserts no false highlight from the ordinary
-chat, one highlight from the burst saved as a valid MP4 covering run-up and
-aftermath, and that clip delivered to the engine with the rights flag and key. `npm test` needs Node and, for
-the remux test, ffmpeg; the end-to-end test needs Playwright and ffmpeg.
+`npm test` needs Node, and ffmpeg for the MP4 tests; the end-to-end tests need
+Playwright and ffmpeg. The end-to-end suites use local servers that imitate the
+sites:
+
+- **handsfree** opens a channel and does nothing else: capture starts at the best
+  rendition, the ad is never fetched, automatic clips tile the stream, and the
+  files are valid 1080p H.264 MP4s that play straight through.
+- **highlights** runs ordinary chat for 85 seconds, then a burst: no false
+  highlight, one real one, delivered to an imitation of OpenShorts' API.
+- **tabmode** records a real tab: only the player is in the picture, clips are
+  the right length without holes, and a moved player keeps one format.
+- **resilience** kills the service worker mid-recording, takes the stream server
+  down, records three channels at once, and changes channel without a page load.
 
 ## What has not been verified
 
-- **Live Twitch, Kick and YouTube.** Everything above was exercised against a
-  local stream built to the HLS specification and to the stitched-ad markers
-  Twitch is known to use, not against the real sites. YouTube live frequently uses DASH
-  rather than HLS; those streams will need the click-to-record tab mode.
+Checked against the real Twitch on 24 December 2026, on three live channels:
+the page's playlist is recognised, its renditions are read correctly (up to
+1080p60), and live chat is read and counted. The rest of this list has not been
+checked against the real thing:
+
+- **Video from Twitch's servers.** The test environment could not reach them, so
+  no clip has been made from a real broadcast. Ad removal follows the markers
+  Twitch is known to use, tested on imitations.
+- **Kick and YouTube.** Neither has been tried live. Kick's chat selectors are the
+  least certain. YouTube live often uses DASH rather than HLS; those streams need
+  the click-to-record tab mode.
+- **Ads in tab mode.** They are cut using each site's on-screen ad indicator, and
+  site changes can break that.
 - **Google Drive.** The uploader is tested against an imitation of Drive's
-  resumable protocol (chunking, a dropped connection, a 503, an expired
-  token). It has not yet uploaded to a real Drive account.
-- **Chat on the real sites.** Highlights were tested against a page built
-  like Twitch's chat. Real Twitch, Kick and YouTube chat markup has not been
-  read yet, and Kick's selectors are the least certain. Chat extensions that
-  restyle chat (7TV, BTTV) may change what is found.
+  resumable protocol, not a real account.
 - **A running OpenShorts or SupoClip.** The clients are tested against
-  imitations built from each project's source code, not against live servers.
-- **Tab mode in a real tab.** Cropping to the player and the ad indicator
-  selectors have unit-level checks only; site markup changes can break the
-  selectors.
+  imitations built from each project's source code.
+- **Hours-long sessions.** The longest automated run is about two minutes.
 
 ## Limits worth knowing
 
@@ -240,7 +257,7 @@ the remux test, ffmpeg; the end-to-end test needs Playwright and ffmpeg.
 - The buffer is held by the browser (as blobs, which Chrome can page to disk).
   With auto-clip on, 30 minutes is plenty; unlimited is available but grows
   about 3.4 GB per hour per stream at 8 Mbps.
-- Clip boundaries fall on segment edges (about 2 seconds on Twitch).
+- Clips start on a keyframe, so they can run about 2 seconds longer than asked.
 - DRM-protected video cannot be captured in either mode.
 
 ## Responsible use

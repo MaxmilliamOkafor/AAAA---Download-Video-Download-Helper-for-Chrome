@@ -158,7 +158,7 @@ function ScpStreamCards({ container, getSettings, onError, onChanged }) {
       formatTag.hidden = !stats;
       formatTag.classList.add("solo");
       if (stats) {
-        formatTag.textContent = session.mode === "source" ? (stats.container || "ts").toUpperCase() : "WEBM";
+        formatTag.textContent = (stats.container || "ts").toUpperCase();
         formatTag.title = session.mode === "source" ? "Original segments — no re-encoding" : "Re-encoded from the rendered tab";
       }
       return;
@@ -285,7 +285,11 @@ function ScpStreamCards({ container, getSettings, onError, onChanged }) {
     }
 
     const adSeconds = stats ? stats.adSecondsExcluded || (stats.adSegmentsSkipped || 0) * 2 : 0;
-    if (stats && stats.inAdBreak) {
+    if (stats && stats.reconnecting) {
+      els.adNote.hidden = false;
+      els.adNote.dataset.tone = "warn";
+      els.adNote.textContent = "Reconnecting — what is buffered is safe";
+    } else if (stats && stats.inAdBreak) {
       els.adNote.hidden = false;
       els.adNote.dataset.tone = "warn";
       els.adNote.textContent = "⏸ Ad break — excluded";

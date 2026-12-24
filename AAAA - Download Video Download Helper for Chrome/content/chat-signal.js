@@ -6,8 +6,11 @@
 // tab. Nothing is read or sent until a chat list is actually on the page.
 
 (() => {
-  if (window.__scpChatSignal) return;
-  window.__scpChatSignal = true;
+  // Injected again after an extension update: the old copy can no longer reach
+  // the extension, so it is retired and this one takes over.
+  if (window.__scpChatSignal) window.__scpChatSignal();
+  if (/youtube\.com$/.test(location.hostname) && !location.pathname.startsWith("/live_chat")) return;
+  if (!/(twitch\.tv|kick\.com|youtube\.com)$/.test(location.hostname)) return;
 
   const host = location.hostname.replace(/^www\./, "");
   const SITE = host.endsWith("twitch.tv") ? "twitch" : host.endsWith("kick.com") ? "kick" : "youtube";
@@ -98,20 +101,33 @@
     return true;
   }
 
+  function stop() {
+    clearInterval(timer);
+    if (observer) observer.disconnect();
+    if (window.__scpChatSignal === stop) window.__scpChatSignal = null;
+  }
+  window.__scpChatSignal = stop;
+
+  function report(message) {
+    // Without an id the extension was updated or removed under this page.
+    if (!chrome.runtime || !chrome.runtime.id) { stop(); return; }
+    chrome.runtime.sendMessage({ target: "background", type: "chat-signal", site: SITE, ...message }).catch(() => {});
+  }
+
   // Every two seconds: re-find the chat if the page swapped it out, then
   // hand over completed seconds. An empty second is still a sample — silence
   // is information — but only once a chat has been found.
-  setInterval(() => {
+  const timer = setInterval(() => {
     const found = attach();
     if (!found) {
       pending = [];
-      chrome.runtime.sendMessage({ target: "background", type: "chat-signal", site: SITE, found: false, samples: [] }).catch(() => {});
+      report({ found: false, samples: [] });
       return;
     }
     roll();
     if (pending.length === 0) return;
     const samples = pending;
     pending = [];
-    chrome.runtime.sendMessage({ target: "background", type: "chat-signal", site: SITE, found: true, samples }).catch(() => {});
+    report({ found: true, samples });
   }, 2000);
 })();

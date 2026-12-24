@@ -15,23 +15,13 @@ const OFFSCREEN_URL = "offscreen/offscreen.html";
 const sessions = new Map();
 // downloadId -> { url, clipId } for local saves still in progress
 const pendingDownloads = new Map();
-// Tabs the user explicitly stopped — auto-start won't re-arm them until navigation.
-const manualStops = new Set();
-// tabId -> { url, seenAt } — the newest HLS playlist the tab requested.
+// tabId -> page the user stopped there; automatic starts leave that page alone.
+const manualStops = new Map();
+// tabId -> { first, latest }, each { url, seenAt } — stream playlists the tab requested.
 const playlistsByTab = new Map();
 
 const HISTORY_LIMIT = 200;
 const AUTO_CLIP_ALARM = "scp-auto-clip";
-// Sessions that just ended, kept briefly so a final clip that arrives a moment
-// after its capture stopped is still named after the right streamer.
-const endedSessions = new Map();
-
-function rememberEnded(tabId) {
-  const session = sessions.get(tabId);
-  if (!session) return;
-  endedSessions.set(tabId, session);
-  setTimeout(() => endedSessions.delete(tabId), 60_000);
-}
 const PLAYLIST_TTL_MS = 5 * 60 * 1000;
 
 // Starts in flight, keyed by tab. The popup's auto-start and a user click can
@@ -54,32 +44,55 @@ async function doHydrate() {
   ]);
   for (const [k, v] of Object.entries(stored.pendingDownloads || {})) pendingDownloads.set(Number(k), v);
   for (const [k, v] of Object.entries(stored.playlists || {})) playlistsByTab.set(Number(k), v);
-  for (const id of stored.manualStops || []) manualStops.add(id);
+  for (const [k, v] of Object.entries(stored.manualStops || {})) manualStops.set(Number(k), v);
   for (const [k, v] of Object.entries(stored.sessions || {})) sessions.set(Number(k), v);
 
   // The offscreen document is the authority on what is actually recording.
-  // Reconcile against it so a restarted worker neither forgets live captures
-  // nor advertises dead ones.
-  if (sessions.size > 0) {
-    const live = await chrome.runtime
-      .sendMessage({ target: "offscreen", type: "list-captures" })
-      .catch(() => null);
-    if (live && live.ok) {
-      const liveIds = new Set(live.tabIds);
-      for (const tabId of [...sessions.keys()]) {
-        if (!liveIds.has(tabId)) sessions.delete(tabId);
-      }
-    } else {
-      // No offscreen document means nothing is recording.
-      sessions.clear();
-    }
-    await persistSessions();
-    updateBadge();
+  // Rebuild the registry from it, so a restarted worker neither forgets live
+  // captures nor advertises dead ones.
+  const live = await liveCaptures();
+  if (live === null) return; // it did not answer: keep what we knew
+  const known = new Map(sessions);
+  sessions.clear();
+  for (const capture of live) {
+    sessions.set(capture.tabId, {
+      ...capture.session, ...known.get(capture.tabId),
+      tabId: capture.tabId, startedAt: capture.startedAt, mode: capture.mode, quality: capture.quality, status: "recording"
+    });
+  }
+  await persistSessions();
+  updateBadge();
+}
+
+// What the offscreen document is recording: [] when it isn't open, null when
+// it is open but does not answer.
+async function liveCaptures() {
+  if (!(await chrome.offscreen.hasDocument())) return [];
+  for (let i = 0; i < 5; i++) {
+    const live = await toOffscreen({ type: "list-captures" });
+    if (live.ok) return live.captures;
+    await new Promise(r => setTimeout(r, 200)); // still loading
+  }
+  return null;
+}
+
+// Every answer has an `ok`; a missing or busy document reads as a failure.
+async function toOffscreen(message) {
+  try {
+    const res = await chrome.runtime.sendMessage({ target: "offscreen", ...message });
+    return res || { ok: false, error: "The recorder did not answer." };
+  } catch (e) {
+    return { ok: false, error: e.message };
   }
 }
 
 async function persistSessions() {
   await chrome.storage.session.set({ sessions: Object.fromEntries(sessions) });
+  // Unattended recording ends when the computer sleeps: hold it awake (the
+  // screen may still turn off) for as long as something is being recorded.
+  const { keepAwake } = await scpLoadSettings();
+  if (keepAwake && sessions.size > 0) chrome.power.requestKeepAwake("system");
+  else chrome.power.releaseKeepAwake();
 }
 
 async function persistPlaylists() {
@@ -87,68 +100,95 @@ async function persistPlaylists() {
 }
 
 async function persistManualStops() {
-  await chrome.storage.session.set({ manualStops: [...manualStops] });
+  await chrome.storage.session.set({ manualStops: Object.fromEntries(manualStops) });
 }
 
 // Watch for the stream's own HLS playlist so we can buffer original segments
 // instead of re-encoding the rendered tab. Observation only — nothing is
 // blocked, redirected or modified.
-//
-// Two URLs are kept per tab. Players request the master playlist first (it
-// lists every quality) and then poll one rendition every couple of seconds,
-// so `first` is the route to the best quality and `latest` is a fallback
-// that is always fresh.
 chrome.webRequest.onBeforeRequest.addListener(
   details => {
     if (details.tabId < 0) return; // our own fetches from the offscreen document
-    const url = details.url;
-    if (!/\.m3u8(\?|$)/i.test(url)) return;
-    const now = Date.now();
-    const entry = playlistsByTab.get(details.tabId);
-    if (!entry) {
-      playlistsByTab.set(details.tabId, { first: { url, seenAt: now }, latest: { url, seenAt: now } });
-      persistPlaylists().catch(() => {});
-    } else {
-      const stale = now - entry.latest.seenAt > 30_000;
-      entry.latest = { url, seenAt: now };
-      // Rendition polls arrive every ~2s; persisting each one is pointless.
-      if (stale) persistPlaylists().catch(() => {});
-    }
-    maybeAutoMonitor(details.tabId).catch(() => {});
+    if (!/\.m3u8(\?|$)/i.test(details.url)) return;
+    notePlaylist(details.tabId, details.url, Date.now()).catch(() => {});
   },
   { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] }
 );
 
-// Candidate playlist URLs for a tab, best first.
-async function getPlaylistsForTab(tabId) {
-  let entry = playlistsByTab.get(tabId);
+// Recognises master playlist addresses and what they identify. Twitch names
+// the channel (…/channel/hls/<name>.m3u8); Kick's (Amazon IVS) carry a channel
+// id that the page's address does not mention. Null for anything else.
+function masterPlaylist(url) {
+  const twitch = /\/channel\/hls\/([^/.?]+)\.m3u8/i.exec(url);
+  if (twitch) return { id: url.split("?")[0], channel: decodeURIComponent(twitch[1]).toLowerCase() };
+  const ivs = /\.channel\.([A-Za-z0-9]+)\.m3u8/.exec(url);
+  return ivs ? { id: ivs[1], channel: null } : null;
+}
+
+// Per tab: `first`, the playlist the player opened with (the master, which
+// lists every quality), and `latest`, whatever it polls now, always fresh.
+// `next` is another stream's master seen on the same page: a hover preview,
+// or the channel the page is just about to switch to.
+async function notePlaylist(tabId, url, now) {
+  // Stored addresses first: a worker that just woke up must not mistake the
+  // rendition being polled for the master it saw an hour ago.
+  await hydrate();
+  const entry = playlistsByTab.get(tabId);
+  const seen = { url, seenAt: now, ...masterPlaylist(url) };
+  let save = true;
   if (!entry) {
-    // A restarted worker may not have seen the request itself.
-    const { playlists = {} } = await chrome.storage.session.get("playlists");
-    entry = playlists[tabId];
-    if (entry) playlistsByTab.set(tabId, entry);
+    playlistsByTab.set(tabId, { first: seen, latest: seen });
+  } else if (!seen.id) {
+    // Rendition polls arrive every ~2s; persisting each one is pointless.
+    save = now - entry.latest.seenAt > 30_000;
+    entry.latest = seen;
+  } else if (seen.id === entry.first.id || !entry.first.id) {
+    entry.first = seen;
+  } else {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (seen.channel && tab && scpPageChannel(tab.url) === seen.channel) playlistsByTab.set(tabId, { first: seen, latest: seen });
+    else entry.next = seen;
   }
-  if (!entry || !entry.latest) return [];
-  if (Date.now() - entry.latest.seenAt > PLAYLIST_TTL_MS) return [];
+  if (save) await persistPlaylists();
+  await maybeAutoMonitor(tabId);
+}
+
+// The tab moved to another page: carry over only what belongs to it.
+function movePlaylists(tabId, url) {
+  const entry = playlistsByTab.get(tabId);
+  if (!entry) return;
+  const channel = scpPageChannel(url);
+  const belongs = seen => seen && seen.id && Date.now() - seen.seenAt < 15_000 && (seen.channel ? seen.channel === channel : seen === entry.next);
+  const seen = [entry.next, entry.first].find(belongs);
+  if (seen) playlistsByTab.set(tabId, { first: seen, latest: seen });
+  else playlistsByTab.delete(tabId);
+}
+
+// Candidate playlist addresses for a tab, best first.
+function playlistUrls(tabId) {
+  const entry = playlistsByTab.get(tabId);
+  if (!entry) return [];
+  if (Date.now() - Math.max(entry.first.seenAt, entry.latest.seenAt) > PLAYLIST_TTL_MS) return [];
   return [...new Set([entry.first.url, entry.latest.url])];
 }
 
 // Hands-free start: when a live channel page begins playing, buffer it
 // without waiting for a click. Only source capture can do this — recording a
 // tab's pixels requires the user to invoke the extension on that tab.
-const autoMonitorAttempts = new Map(); // tabId -> last attempt, to avoid retry storms
+const autoMonitorAfter = new Map(); // tabId -> earliest next attempt
 
 async function maybeAutoMonitor(tabId) {
   if (sessions.has(tabId) || startsInFlight.has(tabId)) return;
-  await hydrate();
-  if (sessions.has(tabId) || manualStops.has(tabId) || startsInFlight.has(tabId)) return;
-  if (Date.now() - (autoMonitorAttempts.get(tabId) || 0) < 30_000) return;
-  autoMonitorAttempts.set(tabId, Date.now());
+  if (Date.now() < (autoMonitorAfter.get(tabId) || 0)) return;
+  autoMonitorAfter.set(tabId, Date.now() + 30_000); // no retry storms
   const settings = await scpLoadSettings();
   if (!settings.autoMonitor || settings.captureMode === "tab") return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !scpIsLiveChannelPage(tab.url || "")) return;
-  await startCapture(tabId, { sourceOnly: true });
+  const res = await startCapture(tabId, { auto: true, sourceOnly: true });
+  // What this page plays can't be recorded this way (an old broadcast, say):
+  // leave it alone until the page changes.
+  if (!res.ok && /recording, not a live|encrypted|sound separately/.test(res.error)) autoMonitorAfter.set(tabId, Infinity);
 }
 
 let creatingOffscreen = null;
@@ -175,18 +215,11 @@ async function ensureOffscreenDocument() {
 }
 
 // Every capture shares one offscreen document, so closing it kills them all.
-// Only close when the document itself confirms nothing is left recording —
-// the registry here can lag behind, and trusting it has torn down live
-// captures for other tabs.
+// Only close when the document itself confirms it has nothing left to do.
 async function maybeCloseOffscreen() {
-  if (!(await chrome.offscreen.hasDocument())) return;
-  const live = await chrome.runtime
-    .sendMessage({ target: "offscreen", type: "list-captures" })
-    .catch(() => null);
-  if (live && live.ok && live.tabIds.length > 0) return;
-  // Clips still downloading, uploading to Drive or being assembled live there.
-  if (live && live.ok && live.busy > 0) return;
-  if (sessions.size > 0) return;
+  if (startsInFlight.size > 0 || !(await chrome.offscreen.hasDocument())) return;
+  const live = await toOffscreen({ type: "list-captures" });
+  if (!live.ok || live.captures.length > 0 || live.busy > 0) return;
   try { await chrome.offscreen.closeDocument(); } catch { /* already closed */ }
 }
 
@@ -203,10 +236,7 @@ async function injectVideoLocator(tabId) {
   }
   const deadline = Date.now() + 1500;
   while (Date.now() < deadline) {
-    const geometry = await chrome.runtime
-      .sendMessage({ target: "offscreen", type: "peek-rect", tabId })
-      .catch(() => null);
-    if (geometry && geometry.ok && geometry.has) return;
+    if ((await toOffscreen({ type: "peek-rect", tabId })).has) return;
     await new Promise(r => setTimeout(r, 150));
   }
 }
@@ -242,117 +272,91 @@ async function doStartCapture(tabId, { auto = false, sourceOnly = false } = {}) 
     const s = sessions.get(tabId);
     return { ok: true, already: true, mode: s.mode, quality: s.quality };
   }
-  if (auto && manualStops.has(tabId)) {
-    return { ok: false, error: "auto-start suppressed (stopped manually)", suppressed: true };
-  }
-  const tab = await chrome.tabs.get(tabId);
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !/^https?:/.test(tab.url || "")) {
     return { ok: false, error: "Open the stream in a normal web tab first." };
   }
+  if (auto && manualStops.get(tabId) === scpPageKey(tab.url)) {
+    return { ok: false, error: "auto-start suppressed (stopped manually)", suppressed: true };
+  }
 
   const settings = await scpLoadSettings();
-  await ensureOffscreenDocument();
-
-  const meta = {
-    tabId,
+  const session = {
+    url: tab.url,
     title: tab.title || "",
-    url: tab.url || "",
-    site: scpSiteFromUrl(tab.url || ""),
-    streamer: scpStreamerFromTab(tab.url || "", tab.title || ""),
-    startedAt: Date.now(),
-    status: "starting",
-    mode: null,
-    lastError: null
+    site: scpSiteFromUrl(tab.url),
+    streamer: scpStreamerFromTab(tab.url, tab.title || "")
   };
-  sessions.set(tabId, meta);
-  await persistSessions();
-  updateBadge();
-
-  const playlistUrls = await getPlaylistsForTab(tabId);
-  const playlistUrl = playlistUrls[0] || null;
-  const wantSource = settings.captureMode !== "tab" && !!playlistUrl;
-  let res = null;
-
-  // Preferred path: buffer the broadcaster's original segments (no re-encode).
-  if (wantSource) {
-    res = await chrome.runtime.sendMessage({
-      target: "offscreen",
-      type: "start-source-capture",
-      tabId,
-      playlistUrls,
-      settings
-    }).catch(e => ({ ok: false, error: e.message }));
-    if (res && res.ok) {
-      meta.status = "recording";
-      meta.mode = "source";
-      meta.quality = res.quality || null;
-      await persistSessions();
-      updateBadge();
-      return { ok: true, mode: "source", quality: res.quality };
-    }
+  let res;
+  try {
+    await ensureOffscreenDocument();
+    res = await openCapture(tabId, session, settings, sourceOnly);
+  } catch (e) {
+    res = { ok: false, error: e.message || String(e) };
   }
+  if (!res.ok) {
+    // Nothing is registered until it runs, so a failed start leaves no trace.
+    setTimeout(() => maybeCloseOffscreen().catch(() => {}), 0);
+    return { ok: false, error: res.error };
+  }
+  sessions.set(tabId, { ...session, tabId, startedAt: res.startedAt, mode: res.mode, quality: res.quality, status: "recording" });
+  manualStops.delete(tabId);
+  await Promise.all([persistSessions(), persistManualStops()]);
+  // Chrome's Memory Saver would otherwise unload a recorded tab in the
+  // background, and its chat with it.
+  chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+  updateBadge();
+  return { ok: true, mode: res.mode, quality: res.quality };
+}
 
-  // Source mode was requested explicitly but unavailable — say so rather than
-  // silently downgrading the quality the user asked for.
+async function openCapture(tabId, session, settings, sourceOnly) {
+  const urls = settings.captureMode === "tab" ? [] : playlistUrls(tabId);
+  // Preferred: the broadcaster's original segments (no re-encode).
+  let source = null;
+  if (urls.length) {
+    source = await toOffscreen({ type: "start-source-capture", tabId, playlistUrls: urls, settings, session });
+    if (source.ok) return source;
+  }
+  // Source mode was requested explicitly but is unavailable — say so rather
+  // than silently downgrading the quality the user asked for.
   if (settings.captureMode === "source" || sourceOnly) {
-    sessions.delete(tabId);
-    await persistSessions();
-    updateBadge();
-    await maybeCloseOffscreen();
-    const why = playlistUrl
-      ? (res && res.error) || "could not read the stream playlist"
-      : "no stream playlist seen on this tab yet — start playback, then try again";
-    return { ok: false, error: `Source-quality capture unavailable: ${why}.` };
+    const why = source ? source.error : "no stream playlist seen on this tab yet — start playback, then try again";
+    return { ok: false, error: `Source-quality capture unavailable: ${why}` };
   }
-
-  // Universal fallback: record what the tab renders.
-  // Locate the player first so the capture can be cropped to the video alone.
-  if (settings.cropToVideo) await injectVideoLocator(tabId);
-  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
-  res = await chrome.runtime.sendMessage({
-    target: "offscreen",
-    type: "start-capture",
-    tabId,
-    streamId,
-    settings
-  }).catch(e => ({ ok: false, error: e.message }));
-
-  if (!res || !res.ok) {
-    sessions.delete(tabId);
-    await persistSessions();
-    updateBadge();
-    await maybeCloseOffscreen();
-    return { ok: false, error: (res && res.error) || "Could not start capture." };
+  // Universal fallback: record what the tab shows, cropped to the player.
+  await toOffscreen({ type: "forget-rect", tabId });
+  await injectVideoLocator(tabId);
+  let streamId;
+  try {
+    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+  } catch (e) {
+    throw new Error(/not been invoked|activeTab/i.test(e.message)
+      ? "Chrome only allows recording a tab after you click the StreamClip icon on that tab. Open the stream's tab and click it there."
+      : e.message);
   }
-  meta.status = "recording";
-  meta.mode = "tab";
-  meta.mimeType = res.mimeType;
-  updateBadge();
-  return { ok: true, mode: "tab" };
+  return toOffscreen({ type: "start-capture", tabId, streamId, settings, session });
 }
 
 async function stopCapture(tabId, { byUser = false } = {}) {
-  if (!sessions.has(tabId)) return { ok: true };
   if (byUser) {
-    manualStops.add(tabId);
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab) manualStops.set(tabId, scpPageKey(tab.url));
     await persistManualStops();
   }
+  if (!sessions.has(tabId)) return { ok: true };
   const settings = await scpLoadSettings();
-  rememberEnded(tabId);
-  await chrome.runtime
-    .sendMessage({
-      target: "offscreen",
-      type: "stop-capture",
-      tabId,
-      // With automation on, whatever has not been saved yet is saved now.
-      flushAuto: settings.autoClipEnabled
-    })
-    .catch(() => {});
+  // With automation on, whatever has not been saved yet is saved now.
+  await toOffscreen({ type: "stop-capture", tabId, flushAuto: settings.autoClipEnabled });
+  await forgetSession(tabId);
+  return { ok: true };
+}
+
+async function forgetSession(tabId) {
   sessions.delete(tabId);
   await persistSessions();
   updateBadge();
+  chrome.tabs.update(tabId, { autoDiscardable: true }).catch(() => {});
   await maybeCloseOffscreen();
-  return { ok: true };
 }
 
 async function requestClip(tabId, durationSeconds, { auto = false } = {}) {
@@ -363,18 +367,14 @@ async function requestClip(tabId, durationSeconds, { auto = false } = {}) {
   // Assembly is limited by what actually exists either way.
   const cap = scpBufferSeconds(settings) || Infinity;
   const dur = Math.max(5, Math.min(cap, Math.round(durationSeconds || settings.defaultClipSeconds)));
-  const res = await chrome.runtime.sendMessage({
-    target: "offscreen",
+  const res = await toOffscreen({
     type: "make-clip",
     tabId,
     durationSeconds: dur,
     postRollSeconds: settings.postRollSeconds,
     auto
-  }).catch(e => ({ ok: false, error: e.message }));
-  if (!res || !res.ok) {
-    return { ok: false, error: (res && res.error) || "Clip failed." };
-  }
-  return res; // delivery is kicked off by the clip-ready message
+  });
+  return res.ok ? res : { ok: false, error: res.error || "Clip failed." };
 }
 
 async function clipAll(durationSeconds) {
@@ -396,7 +396,6 @@ async function runAutoClips() {
   const now = Date.now();
   let changed = false;
   for (const session of sessions.values()) {
-    if (session.status !== "recording") continue;
     const last = session.lastAutoClipAt || session.startedAt;
     // Alarms tick once a minute; a few seconds of slack keeps the cadence
     // from slipping a whole minute each round.
@@ -449,7 +448,7 @@ async function findClip(clipId) {
 }
 
 function releaseClipUrl(url) {
-  return chrome.runtime.sendMessage({ target: "offscreen", type: "release-url", url }).catch(() => {});
+  return toOffscreen({ type: "release-url", url });
 }
 
 async function persistPendingDownloads() {
@@ -478,17 +477,24 @@ async function startLocalDownload(clipId, url, filename, saveAs) {
 // A finished clip is delivered to each enabled destination. The offscreen
 // document keeps the blob alive until every one of them has finished.
 async function handleClipReady(msg) {
-  // msg: { tabId, url (blob), lengthSeconds, sizeBytes, extension, auto }
-  const session = sessions.get(msg.tabId) || endedSessions.get(msg.tabId) || {};
+  // msg: { tabId, session, url (blob), lengthSeconds, sizeBytes, extension, endedAt, auto }
+  // The session travels with the clip, so one finished after its capture has
+  // ended is still named after the right streamer.
+  const session = msg.session || {};
+  const current = sessions.get(msg.tabId);
+  if (current && msg.auto && msg.kind !== "highlight") {
+    current.lastAutoClipAt = Date.now(); // saved early when the buffer filled up
+    await persistSessions();
+  }
   const settings = await scpLoadSettings();
   const isHighlight = msg.kind === "highlight";
   let filename = scpBuildFileName(settings.fileNameTemplate, {
     site: session.site,
     streamer: session.streamer,
-    title: session.title,
+    title: current && current.url === session.url ? current.title : session.title,
     lengthSeconds: msg.lengthSeconds,
     extension: msg.extension,
-    timestamp: Date.now()
+    timestamp: msg.endedAt || Date.now()
   });
   if (isHighlight) {
     // Highlights get their own folder, and their score in the name, so the
@@ -513,14 +519,11 @@ async function handleClipReady(msg) {
     (settings.shortsEngineScope === "all" || isHighlight);
   const wantEngine = engineEligible && settings.shortsRightsConfirmed;
 
-  await chrome.runtime
-    .sendMessage({
-      target: "offscreen",
-      type: "hold-url",
-      url: msg.url,
-      holds: (wantLocal ? 1 : 0) + (wantDrive ? 1 : 0) + (wantEngine ? 1 : 0)
-    })
-    .catch(() => {});
+  await toOffscreen({
+    type: "hold-url",
+    url: msg.url,
+    holds: (wantLocal ? 1 : 0) + (wantDrive ? 1 : 0) + (wantEngine ? 1 : 0)
+  });
 
   await mutateHistory(list => {
     list.unshift({
@@ -554,34 +557,28 @@ async function handleClipReady(msg) {
     if (settings.driveFolderPerStreamer) {
       folderPath.push(scpSanitizeFileComponent(session.streamer || "stream"));
     }
-    await chrome.runtime
-      .sendMessage({
-        target: "offscreen",
-        type: "drive-upload",
-        url: msg.url,
-        clipId,
-        name: filename.split("/").pop(),
-        folderPath
-      })
-      .catch(() => {});
+    await toOffscreen({
+      type: "drive-upload",
+      url: msg.url,
+      clipId,
+      name: filename.split("/").pop(),
+      folderPath
+    });
   }
 
   if (wantEngine) {
     const { shortsEngineKey = "" } = await chrome.storage.local.get("shortsEngineKey");
-    await chrome.runtime
-      .sendMessage({
-        target: "offscreen",
-        type: "engine-upload",
-        url: msg.url,
-        clipId,
-        engine: settings.shortsEngine,
-        base: settings.shortsEngineUrl,
-        key: shortsEngineKey,
-        filename: filename.split("/").pop(),
-        clipLength: settings.shortsClipLength,
-        title: `${session.streamer || "Stream"}${isHighlight ? " highlight" : ""}`
-      })
-      .catch(() => {});
+    await toOffscreen({
+      type: "engine-upload",
+      url: msg.url,
+      clipId,
+      engine: settings.shortsEngine,
+      base: settings.shortsEngineUrl,
+      key: shortsEngineKey,
+      filename: filename.split("/").pop(),
+      clipLength: settings.shortsClipLength,
+      title: `${session.streamer || "Stream"}${isHighlight ? " highlight" : ""}`
+    });
   }
 
   // Automatic clips stay quiet unless the user asked to hear about them.
@@ -688,22 +685,23 @@ chrome.downloads.onChanged.addListener(async delta => {
 });
 
 async function handleCaptureEnded(msg) {
-  // Offscreen tells us a capture died (tab closed, stream ended, error).
-  const session = sessions.get(msg.tabId);
-  if (!session) return;
-  rememberEnded(msg.tabId);
-  sessions.delete(msg.tabId);
-  await persistSessions();
-  updateBadge();
+  // The recorder reports a capture that ended on its own (stream over, tab
+  // closed, connection lost). Its footage has already been saved.
+  await forgetSession(msg.tabId);
+  // If the page is still playing, look again soon: the stream may be back.
+  autoMonitorAfter.set(msg.tabId, Date.now() + 15_000);
   const settings = await scpLoadSettings();
   if (msg.error && settings.notifyOnCaptureError) {
-    notify(
-      `capend-${msg.tabId}-${Date.now()}`,
-      "Stream capture stopped",
-      `${session.streamer || "Stream"}: ${msg.error}`
-    );
+    notify(`capend-${msg.tabId}-${Date.now()}`, "Stream capture stopped",
+      `${(msg.session && msg.session.streamer) || "Stream"}: ${msg.error}`);
   }
-  await maybeCloseOffscreen();
+}
+
+async function handleClipFailed(msg) {
+  const settings = await scpLoadSettings();
+  if (settings.notifyOnCaptureError) {
+    notify(`clipfail-${Date.now()}`, "Clip could not be saved", `${(msg.session && msg.session.streamer) || "Stream"}: ${msg.error}`);
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -726,9 +724,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (tabId != null && sessions.has(tabId)) {
           const settings = await scpLoadSettings();
           if (settings.highlightEnabled) {
-            await chrome.runtime
-              .sendMessage({ target: "offscreen", type: "chat-signal", tabId, samples: msg.samples, found: msg.found, site: msg.site })
-              .catch(() => {});
+            await toOffscreen({ type: "chat-signal", tabId, samples: msg.samples, found: msg.found, site: msg.site });
           }
         }
         sendResponse({ ok: true });
@@ -768,24 +764,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(await clipAll(msg.durationSeconds));
         break;
       case "switch-quality": {
-        const res = await chrome.runtime
-          .sendMessage({ target: "offscreen", type: "switch-quality", tabId: msg.tabId, url: msg.url })
-          .catch(e => ({ ok: false, error: e.message }));
+        const res = await toOffscreen({ type: "switch-quality", tabId: msg.tabId, url: msg.url });
         const session = sessions.get(msg.tabId);
-        if (res && res.ok && session) {
+        if (res.ok && session) {
           session.quality = res.quality;
           await persistSessions();
         }
-        sendResponse(res || { ok: false, error: "Could not switch quality." });
+        sendResponse(res);
         break;
       }
       case "get-sessions": {
         const list = await Promise.all(
           [...sessions.values()].map(async s => {
-            const stats = await chrome.runtime
-              .sendMessage({ target: "offscreen", type: "get-stats", tabId: s.tabId })
-              .catch(() => null);
-            return { ...s, stats: stats && stats.ok ? stats.stats : null };
+            const res = await toOffscreen({ type: "get-stats", tabId: s.tabId });
+            return { ...s, stats: res.ok ? res.stats : null };
           })
         );
         const settings = await scpLoadSettings();
@@ -802,6 +794,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await handleClipReady(msg);
         sendResponse({ ok: true });
         break;
+      case "clip-failed":
+        await handleClipFailed(msg);
+        sendResponse({ ok: true });
+        break;
+      case "playlist-urls":
+        sendResponse({ ok: true, urls: playlistUrls(msg.tabId) });
+        break;
+      case "offscreen-idle":
+        await maybeCloseOffscreen();
+        sendResponse({ ok: true });
+        break;
       case "capture-ended":
         await handleCaptureEnded(msg);
         sendResponse({ ok: true });
@@ -812,9 +815,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const tabId = sender && sender.tab && sender.tab.id;
         if (tabId != null) {
           const { type, target, ...geometry } = msg;
-          await chrome.runtime
-            .sendMessage({ target: "offscreen", type: "video-rect", tabId, geometry })
-            .catch(() => {});
+          await toOffscreen({ type: "video-rect", tabId, geometry });
         }
         sendResponse({ ok: true });
         break;
@@ -834,9 +835,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== "sync" || !changes.settings) return;
   const settings = scpNormalizeSettings(changes.settings.newValue);
-  await chrome.runtime
-    .sendMessage({ target: "offscreen", type: "update-settings", settings })
-    .catch(() => {});
+  await hydrate();
+  await toOffscreen({ type: "update-settings", settings });
+  await persistSessions(); // re-applies "keep awake"
 });
 
 // Keyboard shortcuts.
@@ -847,54 +848,59 @@ chrome.commands.onCommand.addListener(async command => {
     await chrome.tabs.create({ url: chrome.runtime.getURL("dashboard/dashboard.html") });
     return;
   }
-  if (command === "clip-all-tabs") {
-    await clipAll(settings.defaultClipSeconds);
-    return;
-  }
-  if (command === "clip-active-tab") {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tab && sessions.has(tab.id)) {
-      await requestClip(tab.id, settings.defaultClipSeconds);
-    } else {
-      // Not on a monitored tab (e.g. you're editing in another window) — clip everything.
-      await clipAll(settings.defaultClipSeconds);
-    }
-    return;
-  }
+  // A shortcut has no window to report in, so problems become notifications.
+  const report = (title, res) => {
+    if (res && !res.ok) notify(`cmd-${Date.now()}`, title, res.error || "Something went wrong.");
+  };
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (command === "toggle-monitor") {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (!tab) return;
-    if (sessions.has(tab.id)) {
-      await stopCapture(tab.id, { byUser: true });
-    } else {
-      await startCapture(tab.id);
-    }
+    if (sessions.has(tab.id)) await stopCapture(tab.id, { byUser: true });
+    else report("Could not start monitoring", await startCapture(tab.id));
+    return;
+  }
+  if (sessions.size === 0) {
+    report("Nothing to clip", { ok: false, error: "No stream is being monitored. Open a live stream first." });
+  } else if (command === "clip-active-tab" && tab && sessions.has(tab.id)) {
+    report("Clip not saved", await requestClip(tab.id, settings.defaultClipSeconds));
+  } else {
+    // Not on a monitored tab (e.g. you're editing in another window), or
+    // asked for all of them — clip everything.
+    const res = await clipAll(settings.defaultClipSeconds);
+    if (res.count === 0) report("Clip not saved", { ok: false, error: "The buffers are still filling — try again in a moment." });
   }
 });
+
+const lastPage = new Map(); // tabId -> page its playlists belong to
 
 // Keep session titles fresh and drop sessions whose tabs disappear.
 chrome.tabs.onRemoved.addListener(async tabId => {
   await hydrate();
   manualStops.delete(tabId);
   playlistsByTab.delete(tabId);
+  autoMonitorAfter.delete(tabId);
+  lastPage.delete(tabId);
   await Promise.all([persistManualStops(), persistPlaylists()]);
-  if (sessions.has(tabId)) await stopCapture(tabId);
+  await stopCapture(tabId);
 });
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (!changeInfo.url && !changeInfo.title) return;
   await hydrate();
-  const s = sessions.get(tabId);
   if (changeInfo.url) {
-    const samePage = s && scpPageKey(s.url) === scpPageKey(changeInfo.url);
-    if (!samePage) {
+    const key = scpPageKey(changeInfo.url);
+    const s = sessions.get(tabId);
+    if (s && scpPageKey(s.url) !== key) {
       // A different page in the same tab (e.g. clicking through to another
       // channel). Source capture does not depend on the tab, so it would keep
       // buffering the previous stream forever — stop it, saving what is left.
-      if (s) await stopCapture(tabId);
-      manualStops.delete(tabId);
-      playlistsByTab.delete(tabId);
-      autoMonitorAttempts.delete(tabId);
-      await Promise.all([persistManualStops(), persistPlaylists()]);
+      await stopCapture(tabId);
+    }
+    if (lastPage.get(tabId) !== key && !sessions.has(tabId)) {
+      lastPage.set(tabId, key);
+      autoMonitorAfter.delete(tabId);
+      movePlaylists(tabId, changeInfo.url);
+      await persistPlaylists();
+      if (playlistsByTab.has(tabId)) maybeAutoMonitor(tabId).catch(() => {});
     }
   }
   const current = sessions.get(tabId);
@@ -907,8 +913,17 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 updateBadge();
 
 // First run: open the dashboard so the user sees what is already switched on.
+// After an install or update, stream pages that were already open have no
+// working chat reader (or an orphaned old one): give them a fresh one.
 chrome.runtime.onInstalled.addListener(details => {
   if (details.reason === "install") {
     chrome.tabs.create({ url: chrome.runtime.getURL("dashboard/dashboard.html#live") });
   }
+  const [{ js: files }] = chrome.runtime.getManifest().content_scripts;
+  chrome.tabs.query({ url: ["*://*.twitch.tv/*", "*://*.kick.com/*", "*://www.youtube.com/*"] }).then(tabs => {
+    for (const tab of tabs) {
+      // Reaches YouTube's chat frame too; the script leaves other frames alone.
+      chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files }).catch(() => {});
+    }
+  });
 });
