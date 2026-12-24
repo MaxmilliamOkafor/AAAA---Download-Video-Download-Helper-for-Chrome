@@ -325,7 +325,7 @@
 
       <div class="panel">
         <h2>Buffer</h2>
-        <p class="desc">How far back a manual clip can reach. Auto-clip only needs the buffer to be at least one segment long.</p>
+        <p class="desc">How far back a clip can reach. With no limit, <strong>All</strong> saves the whole stream since recording began, whatever its length. Footage is kept on your disk while the stream is recorded and removed when it ends.</p>
         <div class="fields">
           <label class="field">
             <span class="label">Buffer length</span>
@@ -340,11 +340,11 @@
               <option value="240">4 hours</option>
               <option value="480">8 hours</option>
               <option value="720">12 hours</option>
-              <option value="0">Unlimited — keep everything</option>
+              <option value="0">No limit — keep the whole stream</option>
             </select>
           </label>
           <label class="field">
-            <span class="label">Memory cap per stream</span>
+            <span class="label">Disk space per stream</span>
             <select class="input" data-setting="maxBufferMB" data-kind="number" id="maxBufferMB">
               <option value="600">600 MB</option>
               <option value="1500">1.5 GB</option>
@@ -353,7 +353,7 @@
               <option value="8000">8 GB</option>
               <option value="16000">16 GB</option>
               <option value="32000">32 GB</option>
-              <option value="0">Unlimited — no cap</option>
+              <option value="0">No limit</option>
             </select>
           </label>
         </div>
@@ -362,7 +362,7 @@
           <button class="btn btn-ghost" type="button" data-quick="light">Light · 10 min</button>
           <button class="btn btn-ghost" type="button" data-quick="long">Long · 1 hour</button>
           <button class="btn btn-ghost" type="button" data-quick="marathon">Marathon · 2 hours</button>
-          <button class="btn btn-ghost" type="button" data-quick="unlimited">Unlimited</button>
+          <button class="btn btn-ghost" type="button" data-quick="unlimited">No limit</button>
         </div>
         <p class="callout" id="buffer-estimate"></p>
       </div>

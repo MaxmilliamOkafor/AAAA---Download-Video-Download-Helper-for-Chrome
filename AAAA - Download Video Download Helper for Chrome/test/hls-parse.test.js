@@ -312,4 +312,15 @@ test("notices renditions whose sound lives in another playlist", () => {
   assert.strictEqual(scpPickVariant(v, 0).height, 1080, "a clip with sound beats a sharper silent one");
 });
 
+// Captured from the real site: an ad shown over the player while the
+// broadcast, and the playlist's "live" segments, carry on.
+test("Twitch's ads beside the stream are not cut out of it", () => {
+  const lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:2",
+    `#EXT-X-DATERANGE:ID="maf-ad-1798139952-60000000000",CLASS="twitch-maf-ad",START-DATE="${at(0)}",PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6"`];
+  for (let i = 0; i < 10; i++) lines.push(`#EXT-X-PROGRAM-DATE-TIME:${at(i * 2)}`, "#EXTINF:2.000,live", `${i}.ts`);
+  const p = scpParseMediaPlaylist(lines.join("\n"), "https://v.example/x.m3u8");
+  assert.strictEqual(p.adSegmentCount, 0);
+  assert.strictEqual(p.inAdBreak, false);
+});
+
 console.log(`\n${passed} HLS parser tests passed`);

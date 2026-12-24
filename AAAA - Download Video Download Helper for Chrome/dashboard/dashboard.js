@@ -136,15 +136,18 @@ function renderEstimates() {
   const seconds = scpBufferSeconds(settings);
   const capBytes = settings.maxBufferMB * 1024 * 1024;
   let text;
-  if (!seconds || !capBytes) {
-    text = `Unlimited: nothing is discarded, so a stream grows about ${scpFormatBytes(scpEstimateBytes(3600, mbps))} ` +
-      `per hour at ~${mbps} Mbps. Stop monitoring when a session is done.`;
+  const perHour = scpFormatBytes(scpEstimateBytes(3600, mbps));
+  if (!seconds && !capBytes) {
+    text = `No limit: the whole stream is kept, about ${perHour} of disk space per hour at ~${mbps} Mbps for each stream. ` +
+      "If the disk gets nearly full, the oldest footage makes room and you are told.";
+  } else if (!seconds) {
+    text = `Keeps the last ${scpFormatBytes(capBytes)} of each stream, roughly ${scpFormatDuration((capBytes * 8) / (mbps * 1e6))} at ~${mbps} Mbps.`;
   } else {
     const wanted = scpEstimateBytes(seconds, mbps);
-    text = `A ${scpFormatDuration(seconds)} buffer at ~${mbps} Mbps holds about ${scpFormatBytes(wanted)} per stream.`;
-    if (wanted > capBytes) {
-      text += ` The ${scpFormatBytes(capBytes)} memory cap cuts that to roughly ` +
-        `${scpFormatDuration((capBytes * 8) / (mbps * 1e6))} — raise the cap to get the full length.`;
+    text = `Keeps the last ${scpFormatDuration(seconds)} of each stream, about ${scpFormatBytes(wanted)} at ~${mbps} Mbps.`;
+    if (capBytes && wanted > capBytes) {
+      text += ` The ${scpFormatBytes(capBytes)} disk space limit cuts that to roughly ` +
+        `${scpFormatDuration((capBytes * 8) / (mbps * 1e6))}.`;
     }
   }
   $("#buffer-estimate").textContent = text;

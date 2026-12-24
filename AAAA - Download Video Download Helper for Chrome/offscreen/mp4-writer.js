@@ -234,8 +234,12 @@ function scpU32Array(values) {
 // per codec setup: footage whose resolution or encoder settings changed
 // midway cannot share a track, so it continues in a second file rather than
 // producing one that breaks halfway.
+//
+// With openExport (see footage-store.js) media goes to disk as it arrives:
+// call drain() after each add(). Without it everything stays in Blobs.
 class ScpMp4Writer {
-  constructor() {
+  constructor({ openExport = null } = {}) {
+    this.openExport = openExport;
     this.files = [];
     this.file = null;
   }
@@ -346,7 +350,7 @@ class ScpMp4Writer {
   // Copied bytes are batched into Blobs, which the browser may move to disk.
   #store(file, piece, size, copied) {
     file.batch.push(piece);
-    if (copied) file.batchBytes += size;
+    if (copied || this.openExport) file.batchBytes += size;
     if (file.batchBytes >= SCP_MP4_BATCH) this.#flush(file);
   }
 
@@ -356,11 +360,30 @@ class ScpMp4Writer {
     file.batchBytes = 0;
   }
 
-  // Returns [{ blob, durationSeconds, width, height, videoFrames }].
-  finish() {
+  // Moves finished batches to disk.
+  async drain() {
+    if (!this.openExport) return;
+    for (const file of this.files) {
+      if (file.parts.length === 0) continue;
+      if (file.disk === undefined) file.disk = await this.openExport();
+      if (!file.disk) continue;
+      for (const part of file.parts.splice(0)) await file.disk.write(part);
+    }
+  }
+
+  // Gives up: removes what was written so far.
+  async discard() {
+    for (const file of this.files) if (file.disk) await file.disk.discard();
+  }
+
+  // Returns [{ blob, durationSeconds, width, height, videoFrames, discard }].
+  // discard() frees the disk space once the file has been delivered.
+  async finish() {
     const out = [];
     for (const file of this.files) {
       this.#flush(file);
+      await this.drain();
+      const media = file.disk ? [await file.disk.close()] : file.parts;
       const tracks = file.tracks.filter(t => t.sizes.length > 0);
       if (tracks.length === 0) continue;
 
@@ -369,7 +392,8 @@ class ScpMp4Writer {
       const seconds = Math.max(...tracks.map(t => t.endPts / t.timescale)) - zero;
 
       const ftyp = scpBox("ftyp", scpText("isom"), scpU32(0x200), scpText("isomiso2avc1mp41"));
-      const large = file.mediaBytes + 64 * 1024 * 1024 > 0xffffffff;
+      // Files beyond 4 GB need 64-bit sizes and offsets.
+      const large = file.mediaBytes + ftyp.byteLength + 16 + this.#moov(tracks, zero, seconds, 0, true).byteLength > 0xffffffff;
       const mdatHeader = new Uint8Array(large ? 16 : 8);
       const mdatView = new DataView(mdatHeader.buffer);
       mdatHeader.set(scpText("mdat"), 4);
@@ -388,11 +412,12 @@ class ScpMp4Writer {
 
       const video = tracks.find(t => t.handler === "vide");
       out.push({
-        blob: new Blob([ftyp, moov, mdatHeader, ...file.parts], { type: "video/mp4" }),
+        blob: new Blob([ftyp, moov, mdatHeader, ...media], { type: "video/mp4" }),
         durationSeconds: seconds,
         width: video ? Math.round(video.width) : 0,
         height: video ? Math.round(video.height) : 0,
-        videoFrames: video ? video.sizes.length : 0
+        videoFrames: video ? video.sizes.length : 0,
+        discard: () => (file.disk ? file.disk.discard() : null)
       });
     }
     return out;

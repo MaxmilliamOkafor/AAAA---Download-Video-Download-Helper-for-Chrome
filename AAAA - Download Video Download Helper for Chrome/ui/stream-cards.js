@@ -35,7 +35,7 @@ function ScpStreamCards({ container, getSettings, onError, onChanged }) {
       <div class="clip-buttons"></div>
     </div>
     <div class="custom-row">
-      <input class="custom-min" type="number" min="0" max="720" placeholder="min" aria-label="Custom clip length, minutes" />
+      <input class="custom-min" type="number" min="0" placeholder="min" aria-label="Custom clip length, minutes" />
       <span aria-hidden="true">:</span>
       <input class="custom-sec" type="number" min="0" max="59" placeholder="sec" aria-label="Custom clip length, seconds" />
       <button class="btn btn-ghost custom-clip" type="button">Clip</button>
@@ -92,8 +92,7 @@ function ScpStreamCards({ container, getSettings, onError, onChanged }) {
     card.all = presetButton("All");
     card.all.btn.classList.add("btn-all");
     card.all.btn.addEventListener("click", () => {
-      const seconds = Math.max(5, (card.maxBufferSeconds || card.bufferedSeconds || 60) + 120);
-      clip(tabId, seconds, card.all.btn, card.all.labelEl);
+      clip(tabId, SCP_LONGEST_SECONDS, card.all.btn, card.all.labelEl);
     });
     els.btnBox.append(card.all.btn);
 
@@ -285,7 +284,12 @@ function ScpStreamCards({ container, getSettings, onError, onChanged }) {
     }
 
     const adSeconds = stats ? stats.adSecondsExcluded || (stats.adSegmentsSkipped || 0) * 2 : 0;
-    if (stats && stats.reconnecting) {
+    const saving = stats && stats.exports && stats.exports.find(x => x.seconds >= 300);
+    if (saving) {
+      els.adNote.hidden = false;
+      els.adNote.dataset.tone = "";
+      els.adNote.textContent = `Saving ${scpFormatDuration(saving.seconds)} — ${Math.round(saving.fraction * 100)}%`;
+    } else if (stats && stats.reconnecting) {
       els.adNote.hidden = false;
       els.adNote.dataset.tone = "warn";
       els.adNote.textContent = "Reconnecting — what is buffered is safe";

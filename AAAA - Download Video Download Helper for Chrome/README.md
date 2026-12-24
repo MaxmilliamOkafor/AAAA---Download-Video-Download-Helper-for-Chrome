@@ -164,8 +164,22 @@ broadcaster changes resolution mid-stream, the clip continues in a second file.
   separate document, and the worker finds every running capture again.
 - **The computer:** it is kept from sleeping while something records (setting
   in **Capture**), and recorded tabs are exempt from Memory Saver.
-- **Full buffer:** footage that has not been saved yet is saved early instead of
-  being dropped.
+- **Full buffer:** if you set a limit, footage that has not been saved yet is
+  saved early instead of being dropped.
+
+## No limit on length
+
+The whole stream since recording began is kept, and **All** exports it as one file,
+whatever its length or size. The footage is kept in files on your disk (a private
+folder managed by Chrome) and removed when the stream ends, so the disk is the only limit:
+
+- About 3.4 GB per hour per stream at 8 Mbps while it is being recorded.
+- Exporting briefly needs the clip's size twice more: once while it is put
+  together, once for the finished file in Downloads.
+- Below 5 GB of free space, the oldest footage makes room and you get a notification.
+
+Recording starts when you open the stream, so what was broadcast before that is
+not included. To save space, set a limit in **Capture**.
 
 ## Architecture
 
@@ -178,6 +192,7 @@ drive-auth.js            Google sign-in for the worker (launchWebAuthFlow)
 offscreen/               Long-lived capture document
   offscreen.js             capture engines, clip registry, highlights, routing
   shorts-engine.js         OpenShorts / SupoClip API clients
+  footage-store.js         keeps footage and exports in files on disk
   hls-buffer.js            source mode: playlist polling, segment buffer
   tab-recorder.js          tab mode: crop to the player, record as MP4
   ts-to-mp4.js             MPEG-TS and fMP4 segments -> MP4, no re-encoding
@@ -210,8 +225,9 @@ to the Chrome Web Store, which assigns its own.
 ## Tests
 
 ```
-npm test            # 81 unit tests
+npm test            # 82 unit tests
 npm run test:e2e    # 35 checks in real Chromium with the extension loaded
+npm run test:long   # 4 checks: a 2-hour, 4 GB stream exported whole (needs 15 GB)
 ```
 
 `npm test` needs Node, and ffmpeg for the MP4 tests; the end-to-end tests need
@@ -254,9 +270,6 @@ checked against the real thing:
 - Source mode roughly doubles bandwidth per stream; several streams at once
   add up. Pick a lower rendition on a card, or cap source quality in
   **Capture**, if playback stutters.
-- The buffer is held by the browser (as blobs, which Chrome can page to disk).
-  With auto-clip on, 30 minutes is plenty; unlimited is available but grows
-  about 3.4 GB per hour per stream at 8 Mbps.
 - Clips start on a keyframe, so they can run about 2 seconds longer than asked.
 - DRM-protected video cannot be captured in either mode.
 

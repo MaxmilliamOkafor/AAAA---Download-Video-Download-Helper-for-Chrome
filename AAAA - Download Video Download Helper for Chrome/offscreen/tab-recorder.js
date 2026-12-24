@@ -71,7 +71,7 @@ function scpDrawPlan({ frameWidth, frameHeight, geometry, width, height }) {
 }
 
 class ScpTabRecorder {
-  constructor({ tabId, streamId, geometry, settings, onEnd, isProtected, onPressure }) {
+  constructor({ tabId, streamId, geometry, settings, onEnd, isProtected, onPressure, store }) {
     this.tabId = tabId;
     this.streamId = streamId;
     this.geometry = settings.cropToVideo ? geometry || null : null;
@@ -79,6 +79,8 @@ class ScpTabRecorder {
     this.onEnd = onEnd || (() => {});
     this.isProtected = isProtected || (() => false);
     this.onPressure = onPressure || (() => {});
+
+    this.store = store || { put: async blob => blob, drop() {} };
 
     this.segments = []; // [{ n, seq, duration, t, bytes: Blob, init, key, frames }]
     this.bytes = 0;
@@ -245,11 +247,13 @@ class ScpTabRecorder {
         if (runs.length) {
           const span = scpMp4Span(runs);
           const video = runs.filter(r => r.track.handler === "vide").reduce((a, r) => a + r.samples.length, 0);
+          const file = await this.store.put(blob.slice(from, end));
+          if (this.stopped) { this.store.drop(file); return; }
           this.segments.push({
             n: this.count, seq: this.count++,
             t: (this.clockStart || this.startedAt) + span.start * 1000,
             duration: span.end - span.start,
-            bytes: blob.slice(from, end), init: this.initBytes, key: span.key, frames: video
+            bytes: file, init: this.initBytes, key: span.key, frames: video
           });
           this.bytes += end - from;
           this.latest = span.end;
@@ -275,9 +279,22 @@ class ScpTabRecorder {
         this.onPressure();
         break;
       }
-      this.bytes -= this.segments.shift().bytes.size;
+      this.#dropOldest();
     }
     if (this.segments.length) this.adWindows = this.adWindows.filter(w => w.end >= this.segments[0].t);
+  }
+
+  #dropOldest() {
+    const { bytes } = this.segments.shift();
+    this.bytes -= bytes.size;
+    this.store.drop(bytes);
+  }
+
+  // See ScpHlsBuffer.makeRoom.
+  makeRoom(bytes) {
+    const before = this.bytes;
+    while (this.segments.length > 1 && before - this.bytes < bytes && !this.isProtected(this.segments[0])) this.#dropOldest();
+    return before - this.bytes;
   }
 
   // Waits for footage up to this moment: the encoder hands it over in pieces
@@ -332,11 +349,11 @@ class ScpTabRecorder {
     return list;
   }
 
-  async makeClip(request) {
+  async makeClip(request, { openExport = null, onProgress = null } = {}) {
     const selected = (Array.isArray(request) ? request : this.select(request)).filter(s => !this.#isAd(s));
     if (selected.length === 0) throw new Error("The buffer is still warming up — try again in a couple of seconds.");
-    const files = await scpSegmentsToMp4(selected.map(s => ({ ...s, blob: s.bytes })));
-    return files.map(f => ({ blob: f.blob, lengthSeconds: Math.round(f.durationSeconds), extension: "mp4" }));
+    const files = await scpSegmentsToMp4(selected.map(s => ({ ...s, blob: s.bytes })), { openExport, onProgress });
+    return files.map(f => ({ blob: f.blob, lengthSeconds: Math.round(f.durationSeconds), extension: "mp4", discard: f.discard }));
   }
 
   stats() {
@@ -382,6 +399,7 @@ class ScpTabRecorder {
     if (this.pictureTrack) this.pictureTrack.stop();
     if (this.stream) this.stream.getTracks().forEach(t => t.stop());
     if (this.audio) this.audio.close().catch(() => {});
+    for (const s of this.segments) this.store.drop(s.bytes);
     this.segments = [];
     this.bytes = 0;
   }

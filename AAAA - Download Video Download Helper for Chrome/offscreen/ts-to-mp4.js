@@ -42,45 +42,56 @@ function scpTransmuxTs(bytes, muxLib) {
 // Returns [{ blob, durationSeconds, width, height, videoFrames }], normally
 // one file; more only when the broadcast changed resolution or encoder setup.
 // A single damaged segment is skipped; throws when nothing could be used.
-async function scpSegmentsToMp4(segments, muxLib) {
+async function scpSegmentsToMp4(segments, { muxLib = null, openExport = null, onProgress = null } = {}) {
   if (!segments || segments.length === 0) throw new Error("nothing to remux");
-  const writer = new ScpMp4Writer();
+  const writer = new ScpMp4Writer({ openExport });
   const inits = new Map(); // fMP4 init bytes -> parsed
   let previousSeq = null;
   let skipped = false;
   let lastError = null;
   let used = 0;
 
-  for (const segment of segments) {
-    const gap = skipped || !!segment.discontinuity ||
-      (previousSeq != null && segment.seq != null && segment.seq !== previousSeq + 1);
-    previousSeq = segment.seq == null ? null : segment.seq;
-    const source = new Uint8Array(await segment.blob.arrayBuffer());
-    try {
-      let added;
-      if (segment.init) {
-        if (!inits.has(segment.init)) inits.set(segment.init, scpParseMp4Init(segment.init));
-        const init = inits.get(segment.init);
-        if (!init) throw new Error("unreadable init segment");
-        added = writer.add(source, { init, blob: segment.blob, discontinuity: gap });
-      } else {
-        const { init, fragments } = scpTransmuxTs(source, muxLib);
-        added = writer.add(fragments, { init: scpParseMp4Init(init), discontinuity: gap });
-      }
-      skipped = !added;
-      if (added) used++;
-    } catch (e) {
-      if (/copy-protected/.test(e.message)) throw e;
-      lastError = e;
-      skipped = true;
-    }
+  try {
+    return await assemble();
+  } catch (e) {
+    await writer.discard();
+    throw e;
   }
-  // Losing most of the footage is not a success: the caller keeps the
-  // original segments instead.
-  if (used < segments.length / 2) throw lastError || new Error("remux produced no media");
-  const files = writer.finish();
-  if (files.length === 0) throw new Error("remux produced no media");
-  return files;
+
+  async function assemble() {
+    for (const [index, segment] of segments.entries()) {
+      if (onProgress) onProgress(index / segments.length);
+      const gap = skipped || !!segment.discontinuity ||
+        (previousSeq != null && segment.seq != null && segment.seq !== previousSeq + 1);
+      previousSeq = segment.seq == null ? null : segment.seq;
+      const source = new Uint8Array(await segment.blob.arrayBuffer());
+      try {
+        let added;
+        if (segment.init) {
+          if (!inits.has(segment.init)) inits.set(segment.init, scpParseMp4Init(segment.init));
+          const init = inits.get(segment.init);
+          if (!init) throw new Error("unreadable init segment");
+          added = writer.add(source, { init, blob: segment.blob, discontinuity: gap });
+        } else {
+          const { init, fragments } = scpTransmuxTs(source, muxLib);
+          added = writer.add(fragments, { init: scpParseMp4Init(init), discontinuity: gap });
+        }
+        skipped = !added;
+        if (added) used++;
+      } catch (e) {
+        if (/copy-protected/.test(e.message)) throw e;
+        lastError = e;
+        skipped = true;
+      }
+      await writer.drain(); // a full disk is a real failure, not a damaged segment
+    }
+    // Losing most of the footage is not a success: the caller keeps the
+    // original segments instead.
+    if (used < segments.length / 2) throw lastError || new Error("remux produced no media");
+    const files = await writer.finish();
+    if (files.length === 0) throw new Error("remux produced no media");
+    return files;
+  }
 }
 
 if (typeof module !== "undefined" && module.exports) {

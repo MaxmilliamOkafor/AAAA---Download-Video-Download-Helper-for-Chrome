@@ -16,7 +16,9 @@ const MIN_AUTO_CLIP_SECONDS = 2;
 // tabId -> { engine, session, autoFrom, pending, highlight, ending }
 const captures = new Map();
 
-// url -> { blob, holds }. A clip stays alive until every delivery that needs
+const store = new ScpFootageStore();
+
+// url -> { blob, holds, discard }. A clip stays alive until every delivery that needs
 // it (local download, Drive, shorts engine) has finished.
 const clips = new Map();
 let working = 0; // clips being assembled and uploads under way
@@ -55,6 +57,7 @@ function releaseClip(url) {
   if (clip.holds <= 0) {
     URL.revokeObjectURL(url);
     clips.delete(url);
+    if (clip.discard) clip.discard();
   }
 }
 
@@ -63,11 +66,18 @@ function releaseClip(url) {
 function saveClip(capture, tabId, footage, meta) {
   const last = footage[footage.length - 1];
   const endedAt = last.t + last.duration * 1000;
+  for (const s of footage) store.hold(s.bytes); // the buffer may drop them meanwhile
+  const progress = { seconds: Math.round(footage.reduce((a, s) => a + s.duration, 0)), fraction: 0 };
+  capture.exports.add(progress);
   return busy(async () => {
     try {
-      for (const file of await capture.engine.makeClip(footage)) {
+      const files = await capture.engine.makeClip(footage, {
+        openExport: () => store.openExport(),
+        onProgress: fraction => { progress.fraction = fraction; }
+      });
+      for (const file of files) {
         const url = URL.createObjectURL(file.blob);
-        clips.set(url, { blob: file.blob, holds: 1 });
+        clips.set(url, { blob: file.blob, holds: 1, discard: file.discard });
         const res = await tell({
           type: "clip-ready", tabId, url, session: capture.session, endedAt,
           sizeBytes: file.blob.size, lengthSeconds: file.lengthSeconds, extension: file.extension, ...meta
@@ -76,8 +86,12 @@ function saveClip(capture, tabId, footage, meta) {
       }
       return true;
     } catch (e) {
-      await tell({ type: "clip-failed", session: capture.session, error: e.message || String(e) });
+      const error = e.name === "QuotaExceededError" ? "The disk is full. Free some space and try again: the footage is still buffered." : e.message || String(e);
+      await tell({ type: "clip-failed", session: capture.session, error });
       return false;
+    } finally {
+      capture.exports.delete(progress);
+      for (const s of footage) store.release(s.bytes);
     }
   });
 }
@@ -139,12 +153,13 @@ async function savePending(capture) {
 // ----------------------------------------------------------------- capture
 
 function newCapture(session) {
-  return { engine: null, session, autoFrom: 0, pending: new Set(), highlight: null, ending: null };
+  return { engine: null, session, autoFrom: 0, pending: new Set(), exports: new Set(), highlight: null, ending: null };
 }
 
 function engineHooks(tabId, capture) {
   return {
     tabId,
+    store,
     onEnd: async message => {
       await finish(tabId, { save: capture.engine.settings.autoClipEnabled });
       await tell({ type: "capture-ended", tabId, session: capture.session, error: message });
@@ -234,6 +249,30 @@ function updateSettings(settings) {
     engine.settings = { ...engine.settings, ...settings };
   }
 }
+
+// ------------------------------------------------------------- disk space
+//
+// There is no limit on how much of a stream is kept, except the disk itself.
+// Filling it to the last byte would break the computer and the downloads, so
+// near the end the oldest footage makes room for the new, and the user is told.
+
+const DISK_RESERVE = 5 * 1024 ** 3;
+let toldDiskFull = 0;
+
+async function watchDisk() {
+  if (captures.size === 0) return;
+  let missing = DISK_RESERVE - await store.free();
+  if (missing <= 0) return;
+  let freed = 0;
+  for (const { engine } of [...captures.values()].sort((a, b) => b.engine.bytes - a.engine.bytes)) {
+    if (freed < missing) freed += engine.makeRoom(missing - freed);
+  }
+  if (Date.now() - toldDiskFull > 3600_000) {
+    toldDiskFull = Date.now();
+    tell({ type: "disk-low" });
+  }
+}
+setInterval(() => watchDisk().catch(() => {}), 20_000);
 
 // -------------------------------------------------------------- highlights
 //
@@ -373,7 +412,7 @@ const handlers = {
   },
   "get-stats": msg => {
     const capture = need(msg.tabId);
-    return { stats: { ...capture.engine.stats(), pendingClips: capture.pending.size, highlights: highlightStats(capture) } };
+    return { stats: { ...capture.engine.stats(), pendingClips: capture.pending.size, exports: [...capture.exports], highlights: highlightStats(capture) } };
   },
   "switch-quality": msg => switchQuality(msg.tabId, msg.url),
   "video-rect": msg => {

@@ -3,20 +3,23 @@
 
 const SCP_DEFAULT_SETTINGS = {
   // Rolling buffer
-  bufferMinutes: 30,          // how far back you can clip, per stream
-  maxBufferMB: 4000,           // hard memory cap per stream (oldest footage dropped first)
+  // 0 = no limit: the whole stream since recording began stays available, on
+  // disk. Limits are there for people who want to save space.
+  bufferMinutes: 0,            // how far back you can clip, per stream
+  maxBufferMB: 0,              // disk space per stream (oldest footage dropped first)
+  settingsVersion: 2,
 
   // Clipping
   // Seconds, shown as one-click buttons alongside a permanent "All" button.
-  clipPresets: [30, 60, 300, 900, 1800],
+  clipPresets: [60, 300, 1800, 3600, 7200],
   defaultClipSeconds: 60,          // used by the keyboard shortcut
   customClipEnabled: true,         // show the free-form min/sec field in the popup
   postRollSeconds: 0,              // keep recording N extra seconds after a clip is requested
-  autoStartOnPopupOpen: true,
+  autoStartOnPopupOpen: true,      // opening the popup on a Twitch/Kick/YouTube stream starts monitoring
   // Start buffering as soon as a live channel page starts playing — no click.
   // Works through source capture, which needs no user gesture.
   autoMonitor: true,
-  keepAwake: true,                 // the computer does not go to sleep while recording      // opening the popup on a Twitch/Kick/YouTube stream starts monitoring
+  keepAwake: true,                 // the computer does not go to sleep while recording
 
   // Capture quality
   captureMode: "auto",        // auto (source when available) | source (never re-encode) | tab
@@ -80,6 +83,9 @@ const SCP_DEFAULT_SETTINGS = {
   shortsRightsConfirmed: false    // the user's own attestation, required to send
 };
 
+// Lengths are only checked for being sane: 30 days is longer than any stream.
+const SCP_LONGEST_SECONDS = 30 * 24 * 3600;
+
 const SCP_SHORTS_ENGINES = {
   openshorts: { name: "OpenShorts", app: "http://localhost:5175", keyLabel: "Gemini API key (optional if the server has one)" },
   supoclip: { name: "SupoClip", app: "http://localhost:3107", keyLabel: "SupoClip API key (sk_…)" }
@@ -110,19 +116,13 @@ function scpAutoClipSeconds(settings) {
 
 function scpNormalizeSettings(raw) {
   const s = { ...SCP_DEFAULT_SETTINGS, ...(raw || {}) };
-  // 0 means unlimited for both: keep everything since monitoring started,
-  // bounded only by what the browser will store. Anything unparseable falls
-  // back to the default rather than silently becoming unlimited.
-  // Only an explicit numeric 0 means unlimited. null/undefined/"" must fall
-  // back to the default: Number(null) is 0, so a missing value would otherwise
-  // silently turn unlimited buffering on and fill the user's disk.
-  s.bufferMinutes = clampNum(explicitNum(s.bufferMinutes, SCP_DEFAULT_SETTINGS.bufferMinutes), 0, 1440);
-  s.maxBufferMB = clampNum(explicitNum(s.maxBufferMB, SCP_DEFAULT_SETTINGS.maxBufferMB), 0, 200000);
-  s.defaultClipSeconds = clampNum(s.defaultClipSeconds, 5, scpBufferSeconds(s) || 14400);
+  s.bufferMinutes = clampNum(explicitNum(s.bufferMinutes, SCP_DEFAULT_SETTINGS.bufferMinutes), 0, SCP_LONGEST_SECONDS / 60);
+  s.maxBufferMB = clampNum(explicitNum(s.maxBufferMB, SCP_DEFAULT_SETTINGS.maxBufferMB), 0, 100_000_000);
+  s.defaultClipSeconds = clampNum(s.defaultClipSeconds, 5, scpBufferSeconds(s) || SCP_LONGEST_SECONDS);
   s.clipPresets = (Array.isArray(s.clipPresets) ? s.clipPresets : SCP_DEFAULT_SETTINGS.clipPresets)
-    .map(v => clampNum(v, 5, 14400))
+    .map(v => clampNum(v, 5, SCP_LONGEST_SECONDS))
     .filter((v, i, a) => a.indexOf(v) === i)
-    .slice(0, 6);
+    .slice(0, 12);
   if (s.clipPresets.length === 0) s.clipPresets = [...SCP_DEFAULT_SETTINGS.clipPresets];
   s.postRollSeconds = clampNum(s.postRollSeconds, 0, 60);
   s.autoStartOnPopupOpen = s.autoStartOnPopupOpen !== false;
@@ -134,7 +134,7 @@ function scpNormalizeSettings(raw) {
   s.autoMonitor = s.autoMonitor !== false;
   s.keepAwake = s.keepAwake !== false;
   // Minutes, but not forced to whole ones: a 90-second segment is 1.5.
-  s.autoClipMinutes = Math.min(720, Math.max(0.5, explicitNum(s.autoClipMinutes, 15)));
+  s.autoClipMinutes = Math.min(SCP_LONGEST_SECONDS / 60, Math.max(0.5, explicitNum(s.autoClipMinutes, 15)));
   s.notifyOnAutoClip = s.notifyOnAutoClip === true;
   s.driveEnabled = s.driveEnabled === true;
   s.driveClientId = String(s.driveClientId || "").trim();
@@ -180,8 +180,13 @@ function scpNormalizeSettings(raw) {
 }
 
 async function scpLoadSettings() {
-  const stored = await chrome.storage.sync.get("settings");
-  return scpNormalizeSettings(stored.settings);
+  const { settings } = await chrome.storage.sync.get("settings");
+  // Before version 2 the default was 30 minutes or 4 GB per stream. Lift that
+  // once; a limit chosen from now on is kept.
+  if (settings && !(settings.settingsVersion >= 2)) {
+    Object.assign(settings, { bufferMinutes: 0, maxBufferMB: 0, settingsVersion: 2 });
+  }
+  return scpNormalizeSettings(settings);
 }
 
 async function scpSaveSettings(settings) {

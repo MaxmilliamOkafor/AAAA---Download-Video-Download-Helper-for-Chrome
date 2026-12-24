@@ -798,6 +798,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await handleClipFailed(msg);
         sendResponse({ ok: true });
         break;
+      case "disk-low":
+        notify(`disk-${Date.now()}`, "Disk almost full",
+          "StreamClip is now dropping the oldest unsaved footage to make room. Free some disk space to keep whole streams.");
+        sendResponse({ ok: true });
+        break;
       case "playlist-urls":
         sendResponse({ ok: true, urls: playlistUrls(msg.tabId) });
         break;

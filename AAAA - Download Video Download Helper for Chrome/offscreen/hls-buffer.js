@@ -27,7 +27,7 @@ class ScpHlsBuffer {
   // refreshUrls()       current playlist addresses for this tab, best first
   // isProtected(segment) footage that must not be dropped yet
   // onPressure()        limits reached while protected footage is in the way
-  constructor({ tabId, playlistUrl, settings, onEnd, refreshUrls, isProtected, onPressure, timing }) {
+  constructor({ tabId, playlistUrl, settings, onEnd, refreshUrls, isProtected, onPressure, timing, store }) {
     this.tabId = tabId;
     this.playlistUrl = playlistUrl;
     this.settings = settings;
@@ -35,6 +35,7 @@ class ScpHlsBuffer {
     this.refreshUrls = refreshUrls || (async () => []);
     this.isProtected = isProtected || (() => false);
     this.onPressure = onPressure || (() => {});
+    this.store = store || { put: async blob => blob, drop() {} };
     this.timing = { ...SCP_HLS_TIMING, ...timing };
 
     this.mediaUrl = null;      // rendition playlist being followed
@@ -56,6 +57,7 @@ class ScpHlsBuffer {
   }
 
   #clear() {
+    for (const s of this.segments || []) this.store.drop(s.bytes);
     this.segments = [];        // [{ n, seq, duration, t, bytes: Blob, init, discontinuity }]
     this.bytes = 0;
     this.seconds = 0;
@@ -182,15 +184,15 @@ class ScpHlsBuffer {
 
   // Builds the clip's files: [{ blob, lengthSeconds, extension }]. One file,
   // unless the broadcast changed resolution within the clip.
-  async makeClip(request) {
+  async makeClip(request, { openExport = null, onProgress = null } = {}) {
     const selected = Array.isArray(request) ? request : this.select(request);
     if (selected.length === 0) {
       throw new Error("Source buffer is still filling — try again in a few seconds.");
     }
     if (this.settings.outputFormat !== "original") {
       try {
-        const files = await scpSegmentsToMp4(selected.map(s => ({ ...s, blob: s.bytes })));
-        return files.map(f => ({ blob: f.blob, lengthSeconds: Math.round(f.durationSeconds), extension: "mp4" }));
+        const files = await scpSegmentsToMp4(selected.map(s => ({ ...s, blob: s.bytes })), { openExport, onProgress });
+        return files.map(f => ({ blob: f.blob, lengthSeconds: Math.round(f.durationSeconds), extension: "mp4", discard: f.discard }));
       } catch (e) {
         if (/copy-protected/.test(e.message)) throw e;
         // Never lose a clip to a container problem: fall back to the original.
@@ -205,7 +207,12 @@ class ScpHlsBuffer {
       if (s.init && s.init !== init) { parts.push(s.init); init = s.init; }
       parts.push(s.bytes);
     }
+    // The buffer may drop its files while this one is being delivered.
+    const disk = openExport && await openExport();
+    if (disk) for (const part of parts.splice(0)) await disk.write(part);
+    if (disk) parts.push(await disk.close());
     return [{
+      discard: disk ? disk.discard : null,
       blob: new Blob(parts, { type: isMp4 ? "video/mp4" : "video/mp2t" }),
       lengthSeconds: Math.round(selected.reduce((a, s) => a + s.duration, 0)),
       extension: isMp4 ? "mp4" : "ts"
@@ -321,8 +328,8 @@ class ScpHlsBuffer {
       }
       try {
         const init = seg.mapUrl ? await this.#init(seg.mapUrl) : null;
-        const bytes = await this.#fetch(seg.url, "blob", this.timing.segmentTimeoutMs);
-        if (run !== this.run) return false;
+        const bytes = await this.store.put(await this.#fetch(seg.url, "blob", this.timing.segmentTimeoutMs));
+        if (run !== this.run) { this.store.drop(bytes); return false; }
         this.container = init ? "mp4" : "ts";
         const duration = seg.duration || this.targetDuration || 2;
         this.segments.push({
@@ -366,10 +373,23 @@ class ScpHlsBuffer {
         this.onPressure();
         return;
       }
-      const dropped = this.segments.shift();
-      this.seconds -= dropped.duration;
-      this.bytes -= dropped.bytes.size;
+      this.#dropOldest();
     }
+  }
+
+  #dropOldest() {
+    const dropped = this.segments.shift();
+    this.seconds -= dropped.duration;
+    this.bytes -= dropped.bytes.size;
+    this.store.drop(dropped.bytes);
+  }
+
+  // The disk is nearly full: gives back at least `bytes`, oldest first, but
+  // nothing automation has yet to save. Returns how much was given back.
+  makeRoom(bytes) {
+    const before = this.bytes;
+    while (this.segments.length > 1 && before - this.bytes < bytes && !this.isProtected(this.segments[0])) this.#dropOldest();
+    return before - this.bytes;
   }
 
   // Segments are Blobs, which the browser can move to disk, so a buffer of

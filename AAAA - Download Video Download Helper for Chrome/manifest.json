@@ -3,7 +3,7 @@
   "name": "StreamClip Pro — Live Stream Replay Clipper",
   "short_name": "StreamClip Pro",
   "description": "Hands-free clipping for Twitch, Kick and YouTube live streams: source-quality replay buffer, automatic segment saving, MP4 output and Google Drive delivery.",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "minimum_chrome_version": "130",
   "permissions": [
     "tabCapture",
@@ -16,7 +16,8 @@
     "scripting",
     "alarms",
     "identity",
-    "power"
+    "power",
+    "unlimitedStorage"
   ],
   "host_permissions": [
     "<all_urls>"

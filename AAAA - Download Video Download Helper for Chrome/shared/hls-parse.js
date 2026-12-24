@@ -48,7 +48,12 @@ function scpParseMasterPlaylist(text, baseUrl) {
 // Does this EXT-X-DATERANGE describe advertising? Matches "ad" as a word of
 // its own ("twitch-stitched-ad"), never as letters inside another word
 // ("broadcast", "metadata").
+//
+// Twitch also announces ads it shows beside or over the player
+// ("twitch-maf-ad", is_stitched: false). The broadcast runs on underneath, so
+// cutting those would lose real footage: on Twitch only stitched ads count.
 function scpIsAdRange(attrs) {
+  if (/^twitch-/i.test(attrs.CLASS || "")) return /stitched-ad/i.test(attrs.CLASS);
   return /(^|[^a-z])(ads?|advert[a-z]*|commercial)([^a-z]|$)/i.test(attrs.CLASS || "") ||
     /^stitched-ad/i.test(attrs.ID || "") ||
     Object.keys(attrs).some(k => k.startsWith("X-TV-TWITCH-AD"));
