@@ -178,6 +178,9 @@ folder managed by Chrome) and removed when the stream ends, so the disk is the o
   together, once for the finished file in Downloads.
 - Below 5 GB of free space, the oldest footage makes room and you get a notification.
 
+Leave Chrome open until a clip shows as saved: a two-hour export can take a few
+minutes, and closing Chrome discards footage that is not saved yet.
+
 Recording starts when you open the stream, so what was broadcast before that is
 not included. To save space, set a limit in **Capture**.
 
@@ -246,14 +249,14 @@ sites:
 
 ## What has not been verified
 
-Checked against the real Twitch on 24 December 2026, on three live channels:
-the page's playlist is recognised, its renditions are read correctly (up to
-1080p60), and live chat is read and counted. The rest of this list has not been
-checked against the real thing:
+Checked on the real Twitch on 24 December 2026: three live channels at a time
+start by themselves at 1080p60, and their clips play without gaps, with sound in
+step. Chat highlights are saved, and the stream is kept whole through the ads
+Twitch shows beside it. The rest of this list has not been checked against the
+real thing:
 
-- **Video from Twitch's servers.** The test environment could not reach them, so
-  no clip has been made from a real broadcast. Ad removal follows the markers
-  Twitch is known to use, tested on imitations.
+- **Ads stitched into a Twitch stream.** None appeared during the live runs. Their
+  removal follows the markers Twitch is known to use, tested on imitations.
 - **Kick and YouTube.** Neither has been tried live. Kick's chat selectors are the
   least certain. YouTube live often uses DASH rather than HLS; those streams need
   the click-to-record tab mode.
@@ -263,7 +266,8 @@ checked against the real thing:
   resumable protocol, not a real account.
 - **A running OpenShorts or SupoClip.** The clients are tested against
   imitations built from each project's source code.
-- **Hours-long sessions.** The longest automated run is about two minutes.
+- **Hours-long live sessions.** The longest live run is 13 minutes. A two-hour, 4.7 GB
+  stream was recorded and exported whole, but played faster than real time.
 
 ## Limits worth knowing
 
